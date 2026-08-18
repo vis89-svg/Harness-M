@@ -212,28 +212,23 @@ class AIService:
                     weather_context = ""
 
                 # Resolve relative dates ('next month' -> 'september 2026') so the
-                # search targets the right period, then date-anchor unless the
-                # query already carries a concrete future date
+                # search targets the right period
                 resolved_query = self.search_service.expand_relative_time(query)
                 lower_query = resolved_query.lower()
-                has_concrete_date = any(
-                    marker in lower_query
-                    for marker in ("next month", "next week", "tomorrow")
-                )
                 period = self.search_service.extract_requested_period(resolved_query)
                 if period and WeatherService.is_weather_query(user_content):
                     # Weather answers are grounded in live Open-Meteo data;
                     # period partitioning only applies to non-weather queries
                     period = None
-                search_results = self.search_service.search(
-                    resolved_query,
-                    max_results=8 if period else 5,
-                    anchor_date=not has_concrete_date,
-                    freshness_days=7,
+                search_results = self._search_with_strategy(
+                    resolved_query, lower_query, period, now, WeatherService
                 )
                 stale_dropped = search_results.get("stale_results_dropped", 0)
                 had_results = bool(search_results.get("results"))
                 period_note = self._tag_period_evidence(search_results, period)
+                entity_note = self._check_entity_verification(
+                    intent, user_content, search_results
+                )
                 formatted = self.search_service.format_results_for_ai(search_results)
 
                 stale_note = (
@@ -253,16 +248,16 @@ class AIService:
                         "general knowledge if you can, clearly marking anything "
                         "you could not verify."
                     )
+                elif not search_results.get("results") and had_results:
+                    # All results were excluded by period verification; the
+                    # period_note explains why, so no extra status line here
+                    status_note = ""
                 elif not search_results.get("results"):
                     status_note = (
                         "\n\nNOTE: The live web search returned no results for "
                         "this query. Say that you could not find current "
                         "information and avoid inventing any."
                     )
-                elif not search_results.get("results") and had_results:
-                    # All results were excluded by period verification; the
-                    # period_note explains why, so no extra status line here
-                    status_note = ""
                 else:
                     status_note = search_results.get("note", "")
 
@@ -278,7 +273,7 @@ class AIService:
                         + weather_context
                         + "\n"
                         "Current information from live web search (query: "
-                        f"{resolved_query}):\n{formatted}{stale_note}{status_note}{period_note}\n\n"
+                        f"{resolved_query}):\n{formatted}{stale_note}{status_note}{period_note}{entity_note}\n\n"
                         "Instructions: Prefer the live weather data above when "
                         "answering weather questions - it is observed data, more "
                         "reliable than web snippets. For weather answers, present "
@@ -323,7 +318,24 @@ class AIService:
                         "'give me a specific September date, or a range like "
                         "Sept 1-30, and I can compare fares for those "
                         "dates') - do not fall back to generic 'open a "
-                        "flight aggregator' advice. "
+                        "flight aggregator' advice. UNKNOWN != FALSE: if you "
+                        "cannot verify that an entity (country, library, "
+                        "product, person) exists, do not describe it as "
+                        "factual and do not claim it does not exist - say "
+                        "you could not verify it and ask for context. "
+                        "Never construct a fact merely because a "
+                        "plausible-sounding answer exists. CONFLICT RULE: "
+                        "if the results disagree, prefer the source with "
+                        "the most recent timestamp and the strongest domain "
+                        "authority, explain the conflict to the user, and "
+                        "never choose one claim simply because it appears "
+                        "first. NEWS RANKING RULE: when the user asks for "
+                        "the biggest/largest/top stories, rank by how many "
+                        "independent sources report the same story and by "
+                        "recency; give publication timestamps when the "
+                        "snippets contain them; and state explicitly when "
+                        "the ranking reflects editorial judgment rather "
+                        "than a factual measure. "
                         "CRITICAL: Never present old articles "
                         "as current events. If the search results are dated "
                         "before the freshness window or conflict with the "
@@ -381,6 +393,104 @@ class AIService:
                 "information was found."
             )
         return ("\n\n" + "\n".join(lines)) if lines else ""
+
+    def _search_with_strategy(self, resolved_query, lower_query, period, now, weather_service):
+        """Pick the search strategy for the query.
+
+        - News-ranking questions ("biggest stories", "top 5 headlines") run
+          several targeted searches that are merged and deduped by domain so
+          the model can rank by cross-source repetition.
+        - Everything else uses a single search (date-anchored unless the
+          query already carries a concrete future date).
+        """
+        import re as re_mod
+
+        news_ranking = re_mod.search(
+            r"(biggest|largest|top\s+\d+|major)\b.{0,40}"
+            r"\b(news|stories|headlines)\b"
+            r"|\b(news|stories|headlines)\b.{0,40}"
+            r"\b(biggest|largest|top\s+\d+|major)\b",
+            lower_query,
+        )
+        if news_ranking and not weather_service.is_weather_query(resolved_query):
+            return self._search_news_ranked(resolved_query, now)
+
+        has_concrete_date = any(
+            marker in lower_query
+            for marker in ("next month", "next week", "tomorrow")
+        )
+        return self.search_service.search(
+            resolved_query,
+            max_results=8 if period else 5,
+            anchor_date=not has_concrete_date,
+            freshness_days=7,
+        )
+
+    def _search_news_ranked(self, resolved_query, now):
+        """Run several targeted searches for news-ranking questions, merge
+        the results and dedupe by domain. Returns a search_results dict."""
+        from urllib.parse import urlparse
+
+        variants = [
+            resolved_query,
+            f"{resolved_query} headlines today",
+            f"{resolved_query} {now.strftime('%B %Y').lower()}",
+        ]
+        merged, seen_domains, stale_total, any_error = [], set(), 0, None
+        for variant in variants:
+            res = self.search_service.search(
+                variant, max_results=6, anchor_date=False, freshness_days=7
+            )
+            if res.get("error"):
+                any_error = res.get("error")
+                continue
+            stale_total += res.get("stale_results_dropped", 0)
+            for result in res.get("results", []):
+                domain = urlparse(result.get("url", "")).netloc
+                if domain in seen_domains:
+                    continue
+                seen_domains.add(domain)
+                merged.append(result)
+                if len(merged) >= 8:
+                    break
+            if len(merged) >= 8:
+                break
+        if not merged and any_error:
+            return {"error": any_error, "query": resolved_query, "results": []}
+        return {
+            "query": resolved_query,
+            "results": merged,
+            "source": "DuckDuckGo",
+            "stale_results_dropped": stale_total,
+            "note": " (results merged from multiple targeted searches)",
+        }
+
+    def _check_entity_verification(self, intent, user_content, search_results):
+        """Deterministic fake-entity guard for verification questions.
+
+        When the question asks about a specific entity and none of the
+        retrieved results mentions that entity's exact name, the results
+        cannot verify it - return a note that forces an honest refusal
+        instead of letting the model borrow facts from similar-sounding
+        entities (e.g. 'Westlandia' vs the Dutch region 'Westland')."""
+        if not (intent and intent.get("verification_needed")):
+            return ""
+        from services.intents.detector import SearchIntent
+
+        entity = SearchIntent.extract_entity_name(user_content)
+        if not entity:
+            return ""
+        if not search_results.get("results"):
+            return ""
+        if SearchIntent.entity_mentioned(entity, search_results["results"]):
+            return ""
+        return (
+            f"\n\nNOTE: the question asks about '{entity}', but NONE of the "
+            f"search results mention that exact name - they may concern a "
+            f"similar-sounding but different entity. Do not use these results "
+            f"to make any claim about '{entity}'. Say you could not verify "
+            f"that '{entity}' exists and ask for more context."
+        )
 
     def _generate_with_fallback(self, messages, model=None, **kwargs):
         """Generate using the fallback provider chain."""

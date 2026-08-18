@@ -356,7 +356,16 @@ class ChatViewSet(viewsets.ViewSet):
         # Add system prompt
         groq_messages.insert(0, {
             "role": "system",
-            "content": "You are a helpful AI assistant. Keep responses concise.",
+            "content": (
+                "You are a helpful AI assistant. Keep responses concise and "
+                "relevant. Be honest about uncertainty. If you cannot verify "
+                "that an entity exists (for example an unusual country, "
+                "library, API, product, or person), do not describe it as "
+                "factual - say you could not verify it and ask for context. "
+                "Lack of verification is not proof that something does not "
+                "exist. Never invent facts, names, numbers, or codes to make "
+                "an answer look plausible."
+            ),
         })
         
         # Call Groq

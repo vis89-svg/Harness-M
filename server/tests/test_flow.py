@@ -396,6 +396,23 @@ class ChatFlowTest(TestCase):
         self.assertIn("EVIDENCE TAGS", system_contents)
         self.assertIn("could not verify it applies", system_contents)
         self.assertIn("compare fares for those dates", system_contents)
+        self.assertIn("UNKNOWN != FALSE", system_contents)
+        self.assertIn("plausible-sounding", system_contents)
+        self.assertIn("CONFLICT RULE", system_contents)
+        self.assertIn("NEWS RANKING RULE", system_contents)
+
+    def test_base_system_instructions_anti_fabrication(self):
+        """The base system prompt (used even without search) must prevent
+        confident fabrication about unverifiable entities."""
+        from services.context.builder import ContextBuilder
+
+        ai_service = object()
+        builder = ContextBuilder(ai_service, None, None)
+        prompt = builder._get_system_instructions()
+
+        self.assertIn("could not verify", prompt)
+        self.assertIn("Lack of verification is not proof", prompt)
+        self.assertIn("Never invent", prompt)
 
     @patch(
         "services.search.service.WebSearchService.search",
@@ -504,6 +521,107 @@ class ChatFlowTest(TestCase):
             "NOTE: no search result is dated within September 2026",
             system_contents,
         )
+
+    @patch(
+        "services.search.service.WebSearchService.search",
+        side_effect=[
+            {
+                "query": "q1",
+                "results": [
+                    {"title": "Story A", "url": "https://a.com/1",
+                     "excerpt": "First headline today", "snippet": "First headline today",
+                     "source": "DuckDuckGo", "type": "organic"},
+                    {"title": "Story B", "url": "https://b.com/2",
+                     "excerpt": "Second headline", "snippet": "Second headline",
+                     "source": "DuckDuckGo", "type": "organic"},
+                ],
+                "source": "DuckDuckGo",
+            },
+            {
+                "query": "q2",
+                "results": [
+                    {"title": "Story C", "url": "https://c.com/3",
+                     "excerpt": "Third headline", "snippet": "Third headline",
+                     "source": "DuckDuckGo", "type": "organic"},
+                    {"title": "Story B duplicate", "url": "https://b.com/other",
+                     "excerpt": "Same story elsewhere", "snippet": "Same story elsewhere",
+                     "source": "DuckDuckGo", "type": "organic"},
+                ],
+                "source": "DuckDuckGo",
+            },
+            {
+                "query": "q3",
+                "results": [
+                    {"title": "Story D", "url": "https://d.com/4",
+                     "excerpt": "Fourth headline", "snippet": "Fourth headline",
+                     "source": "DuckDuckGo", "type": "organic"},
+                ],
+                "source": "DuckDuckGo",
+            },
+        ],
+    )
+    @patch("services.providers.groq.GroqProvider.generate", return_value=MOCK_RESPONSE)
+    def test_news_ranking_uses_multi_search_and_dedupes(self, mock_generate, mock_search):
+        """'Biggest news stories' questions run several searches whose results
+        are merged and deduped by domain for cross-source ranking."""
+        self.client.post(
+            f"/api/chat/chat/{self.conversation.id}/send/",
+            {"content": "What are the three biggest news stories in India today?"},
+            format="json",
+        )
+
+        self.assertEqual(mock_search.call_count, 3)
+        sent_messages = mock_generate.call_args.args[0]
+        system_contents = " ".join(
+            m["content"] for m in sent_messages if m["role"] == "system"
+        )
+        self.assertIn("Story A", system_contents)
+        self.assertIn("Story B", system_contents)
+        self.assertIn("Story C", system_contents)
+        self.assertIn("Story D", system_contents)
+        # Same domain deduped: only one result from b.com
+        self.assertNotIn("Story B duplicate", system_contents)
+        self.assertIn("merged from multiple targeted searches", system_contents)
+
+    @patch(
+        "services.search.service.WebSearchService.search",
+        return_value={
+            "query": "what is the capital of westlandia",
+            "results": [
+                {"title": "Westland municipality",
+                 "url": "https://example.com/westland",
+                 "excerpt": "Westland is a region in South Holland, Netherlands",
+                 "snippet": "Westland is a region in South Holland, Netherlands",
+                 "source": "DuckDuckGo", "type": "organic"},
+                {"title": "Westland (Dutch municipality)",
+                 "url": "https://example.com/westland2",
+                 "excerpt": "The municipality of Westland includes Naaldwijk",
+                 "snippet": "The municipality of Westland includes Naaldwijk",
+                 "source": "DuckDuckGo", "type": "organic"},
+            ],
+            "source": "DuckDuckGo",
+        },
+    )
+    @patch("services.providers.groq.GroqProvider.generate", return_value=MOCK_RESPONSE)
+    def test_entity_verification_no_name_match_blocks_claims(self, mock_generate, mock_search):
+        """Regression: 'capital of Westlandia' search hits the Dutch region
+        'Westland' - because no result mentions 'Westlandia' itself, the
+        context must forbid using those results for claims about it."""
+        self.client.post(
+            f"/api/chat/chat/{self.conversation.id}/send/",
+            {"content": "What is the capital of Westlandia?"},
+            format="json",
+        )
+
+        sent_messages = mock_generate.call_args.args[0]
+        system_contents = " ".join(
+            m["content"] for m in sent_messages if m["role"] == "system"
+        )
+        self.assertIn(
+            "NONE of the search results mention that exact name",
+            system_contents,
+        )
+        self.assertIn("could not verify that 'Westlandia' exists", system_contents)
 
     @patch(
         "services.search.service.WebSearchService.search",
@@ -762,6 +880,55 @@ class WebSearchServiceTest(TestCase):
 
         chat = check_search_intent("Can you help me write a poem?")
         self.assertFalse(chat["requires"])
+
+    def test_search_intent_verification_questions(self):
+        """Entity-verification questions must trigger search so the model
+        cannot fabricate answers about entities it cannot verify."""
+        from services.intents.detector import check_search_intent
+
+        self.assertTrue(check_search_intent("What is the capital of Westlandia?")["requires"])
+        self.assertTrue(check_search_intent("Does quantum_pickle actually exist?")["requires"])
+        self.assertTrue(check_search_intent("Who created the quantum_pickle package?")["requires"])
+        self.assertTrue(check_search_intent("What is the population of the country of Kobrana?")["requires"])
+        self.assertTrue(check_search_intent("Is there a python library called zodialib?")["requires"])
+        # Ordinary, non-factual questions must not trigger search
+        self.assertFalse(check_search_intent("Explain what an API is")["requires"])
+
+    def test_extract_entity_name(self):
+        from services.intents.detector import SearchIntent
+
+        self.assertEqual(
+            SearchIntent.extract_entity_name("What is the capital of Westlandia?"),
+            "Westlandia",
+        )
+        self.assertEqual(
+            SearchIntent.extract_entity_name("How does the python quantum_pickle library work?"),
+            "quantum_pickle",
+        )
+        self.assertEqual(
+            SearchIntent.extract_entity_name("Does zodialib exist?"),
+            "zodialib",
+        )
+        self.assertEqual(
+            SearchIntent.extract_entity_name("Who created the quantum_pickle package?"),
+            "quantum_pickle",
+        )
+        self.assertIsNone(SearchIntent.extract_entity_name("Explain what an API is"))
+
+    def test_entity_mentioned_normalized(self):
+        from services.intents.detector import SearchIntent
+
+        westland_results = [
+            {"title": "Westland municipality", "excerpt": "Westland is a region in South Holland"}
+        ]
+        # Similar-sounding but different name must NOT count as verification
+        self.assertFalse(SearchIntent.entity_mentioned("Westlandia", westland_results))
+
+        pickle_results = [
+            {"title": "quantum pickle", "excerpt": "A Python package for quantum data"}
+        ]
+        # Normalization matches 'quantum_pickle' to 'quantum pickle'
+        self.assertTrue(SearchIntent.entity_mentioned("quantum_pickle", pickle_results))
 
     def test_extract_requested_period(self):
         from services.search.service import WebSearchService
