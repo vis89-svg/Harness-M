@@ -421,7 +421,7 @@ class ChatFlowTest(TestCase):
             "results": [
                 {
                     "title": "IndiGo September fares",
-                    "url": "https://example.com/indigo",
+                    "url": "https://indigo.example.com/1",
                     "excerpt": "Kochi to Delhi from Rs 10,211 in September",
                     "snippet": "Kochi to Delhi from Rs 10,211 in September",
                     "source": "DuckDuckGo",
@@ -429,7 +429,7 @@ class ChatFlowTest(TestCase):
                 },
                 {
                     "title": "Air India Kochi Delhi",
-                    "url": "https://example.com/airindia",
+                    "url": "https://airindia.example.com/2",
                     "excerpt": "Fare Rs 9,808 on 17 Aug",
                     "snippet": "Fare Rs 9,808 on 17 Aug",
                     "source": "DuckDuckGo",
@@ -437,7 +437,7 @@ class ChatFlowTest(TestCase):
                 },
                 {
                     "title": "ixigo Kochi Delhi",
-                    "url": "https://example.com/ixigo",
+                    "url": "https://ixigo.example.com/3",
                     "excerpt": "Cheap flights from Rs 8,999",
                     "snippet": "Cheap flights from Rs 8,999",
                     "source": "DuckDuckGo",
@@ -482,7 +482,7 @@ class ChatFlowTest(TestCase):
             "results": [
                 {
                     "title": "Air India Kochi Delhi",
-                    "url": "https://example.com/airindia",
+                    "url": "https://airindia.example.com/1",
                     "excerpt": "Fare Rs 9,808 on 17 Aug",
                     "snippet": "Fare Rs 9,808 on 17 Aug",
                     "source": "DuckDuckGo",
@@ -490,7 +490,7 @@ class ChatFlowTest(TestCase):
                 },
                 {
                     "title": "EaseMyTrip Kochi Delhi",
-                    "url": "https://example.com/easemytrip",
+                    "url": "https://easemytrip.example.com/2",
                     "excerpt": "Rs 12,672 on 18 Aug",
                     "snippet": "Rs 12,672 on 18 Aug",
                     "source": "DuckDuckGo",
@@ -521,6 +521,204 @@ class ChatFlowTest(TestCase):
             "NOTE: no search result is dated within September 2026",
             system_contents,
         )
+
+    @patch(
+        "services.search.service.WebSearchService.search",
+        return_value={
+            "query": "cheapest flight kochi to delhi between august 19 and 21 2026",
+            "results": [
+                {
+                    "title": "ixigo COK-DEL fares",
+                    "url": "https://www.ixigo.com/search/flights",
+                    "excerpt": "Cheap flights from Rs 8,999",
+                    "snippet": "Cheap flights from Rs 8,999",
+                    "source": "DuckDuckGo",
+                    "type": "organic",
+                },
+                {
+                    "title": "EaseMyTrip COK-DEL",
+                    "url": "https://www.easemytrip.com/flights",
+                    "excerpt": "Kochi to Delhi from Rs 9,500",
+                    "snippet": "Kochi to Delhi from Rs 9,500",
+                    "source": "DuckDuckGo",
+                    "type": "organic",
+                },
+            ],
+            "source": "DuckDuckGo",
+        },
+    )
+    @patch(
+        "services.search.service.WebSearchService.fetch_page_fares",
+        return_value=[
+            {"date": "2026-08-19", "price": "10898"},
+            {"date": "2026-08-20", "price": "11433"},
+            {"date": "2026-08-25", "price": "9999"},
+        ],
+    )
+    @patch("services.providers.groq.GroqProvider.generate", return_value=MOCK_RESPONSE)
+    def test_fare_enrichment_injects_dated_fares_in_period(
+        self, mock_generate, mock_fetch, mock_search
+    ):
+        """A date-range fare query triggers the enrichment layer: dated fares
+        extracted from source pages are injected as [IN-PERIOD] evidence, and
+        fares outside the requested period are filtered out."""
+        self.client.post(
+            f"/api/chat/chat/{self.conversation.id}/send/",
+            {"content": "Cheapest flight from Kochi to Delhi between Aug 19 and 21?"},
+            format="json",
+        )
+
+        self.assertEqual(mock_fetch.call_count, 2)
+        sent_messages = mock_generate.call_args.args[0]
+        system_contents = " ".join(
+            m["content"] for m in sent_messages if m["role"] == "system"
+        )
+        self.assertIn("Dated fares from source pages:", system_contents)
+        self.assertIn("[IN-PERIOD]", system_contents)
+        self.assertIn("Date: 2026-08-19", system_contents)
+        self.assertIn("Fare: Rs 10898", system_contents)
+        self.assertIn("Date: 2026-08-20", system_contents)
+        # Out-of-period fare filtered by the deterministic layer
+        self.assertNotIn("2026-08-25", system_contents)
+
+    @patch(
+        "services.search.service.WebSearchService.search",
+        return_value={
+            "query": "cheapest flight kochi to delhi between august 19 and 21 2026",
+            "results": [
+                {
+                    "title": "ixigo COK-DEL fares",
+                    "url": "https://www.ixigo.com/search/flights",
+                    "excerpt": "Cheap flights from Rs 8,999",
+                    "snippet": "Cheap flights from Rs 8,999",
+                    "source": "DuckDuckGo",
+                    "type": "organic",
+                }
+            ],
+            "source": "DuckDuckGo",
+        },
+    )
+    @patch(
+        "services.search.service.WebSearchService.fetch_page_fares",
+        return_value=[],
+    )
+    @patch("services.providers.groq.GroqProvider.generate", return_value=MOCK_RESPONSE)
+    def test_fare_enrichment_graceful_fallback(self, mock_generate, mock_fetch, mock_search):
+        """When the source pages yield no dated fares, no enrichment block is
+        added and the existing honest grounding answer is unchanged."""
+        self.client.post(
+            f"/api/chat/chat/{self.conversation.id}/send/",
+            {"content": "Cheapest flight from Kochi to Delhi between Aug 19 and 21?"},
+            format="json",
+        )
+
+        sent_messages = mock_generate.call_args.args[0]
+        system_contents = " ".join(
+            m["content"] for m in sent_messages if m["role"] == "system"
+        )
+        self.assertNotIn("Dated fares from source pages:", system_contents)
+        # The normal search evidence is still present
+        self.assertIn("ixigo COK-DEL fares", system_contents)
+
+    @patch("services.search.service.WebSearchService.fetch_page_fares")
+    @patch(
+        "services.search.service.WebSearchService.search",
+        return_value={
+            "query": "weather in Kerala today",
+            "results": [
+                {
+                    "title": "Kochi Weather",
+                    "url": "https://example.com/weather",
+                    "excerpt": "Rain expected in Kerala this week.",
+                    "snippet": "Rain expected in Kerala this week.",
+                    "source": "DuckDuckGo",
+                    "type": "organic",
+                }
+            ],
+            "source": "DuckDuckGo",
+        },
+    )
+    @patch("services.providers.groq.GroqProvider.generate", return_value=MOCK_RESPONSE)
+    def test_fare_enrichment_not_triggered_for_non_fare_queries(
+        self, mock_generate, mock_search, mock_fetch
+    ):
+        """The enrichment layer must not fetch pages for non-fare queries."""
+        self.client.post(
+            f"/api/chat/chat/{self.conversation.id}/send/",
+            {"content": "What is the weather in Kerala today?"},
+            format="json",
+        )
+
+        mock_fetch.assert_not_called()
+        sent_messages = mock_generate.call_args.args[0]
+        system_contents = " ".join(
+            m["content"] for m in sent_messages if m["role"] == "system"
+        )
+        self.assertNotIn("Dated fares from source pages:", system_contents)
+
+    @patch(
+        "services.search.service.WebSearchService.search",
+        return_value={
+            "query": "how much is the cheapest flight from kochi to delhi on august 19, 2026",
+            "results": [
+                {
+                    "title": "ixigo Kochi Delhi",
+                    "url": (
+                        "https://www.bing.com/aclick?ld=e8HBmpSsJFsHpOyy4PuIw_7TVUCUwugp"
+                        "&u=aHR0cHM6Ly93d3cuaXhpZ28uY29tL2ZsaWdodHM%2FdXRtX3NvdXJjZT1iaW5n"
+                        "&rlid=4e5c26f566d412dbd52a4c7118a45cfc"
+                    ),
+                    "excerpt": "Cheap flights from Rs 8,999",
+                    "snippet": "Cheap flights from Rs 8,999",
+                    "source": "DuckDuckGo",
+                    "type": "organic",
+                },
+                {
+                    "title": "GoIndigo Kochi Delhi",
+                    "url": (
+                        "https://www.bing.com/aclick?ld=e8dgqS67qGyEfUcS2r_IyLUTVUCUzcgAday"
+                        "&u=aHR0cHM6Ly93d3cuZ29pbmRpZ28uaW4vZmxpZ2h0cy5odG1s"
+                        "&rlid=90faa65faed311482330ccdbd0a3c5de"
+                    ),
+                    "excerpt": "Book flights online",
+                    "snippet": "Book flights online",
+                    "source": "DuckDuckGo",
+                    "type": "organic",
+                },
+            ],
+            "source": "DuckDuckGo",
+        },
+    )
+    @patch(
+        "services.search.service.WebSearchService.fetch_page_fares",
+        return_value=[{"date": "2026-08-19", "price": "10898"}],
+    )
+    @patch("services.providers.groq.GroqProvider.generate", return_value=MOCK_RESPONSE)
+    def test_fare_enrichment_resolves_tracking_redirects(
+        self, mock_generate, mock_fetch, mock_search
+    ):
+        """Tracking-only results (bing.com/aclick) must be unwrapped to the
+        real destination before the deep fetch, so 'on August 19, 2026'
+        queries still get dated fares."""
+        self.client.post(
+            f"/api/chat/chat/{self.conversation.id}/send/",
+            {"content": "How much is the cheapest flight from Kochi to Delhi on August 19, 2026?"},
+            format="json",
+        )
+
+        called_urls = [c.args[0] for c in mock_fetch.call_args_list]
+        self.assertIn(
+            "https://www.ixigo.com/flights?utm_source=bing", called_urls
+        )
+        self.assertIn(
+            "https://www.goindigo.in/flights.html", called_urls
+        )
+        sent_messages = mock_generate.call_args.args[0]
+        system_contents = " ".join(
+            m["content"] for m in sent_messages if m["role"] == "system"
+        )
+        self.assertIn("Dated fares from source pages:", system_contents)
+        self.assertIn("Date: 2026-08-19", system_contents)
 
     @patch(
         "services.search.service.WebSearchService.search",
@@ -621,6 +819,45 @@ class ChatFlowTest(TestCase):
             "NONE of the search results mention that exact name",
             system_contents,
         )
+        self.assertIn("could not verify that 'Westlandia' exists", system_contents)
+
+    @patch(
+        "services.search.service.WebSearchService.search",
+        return_value={
+            "query": "what is the capital of westlandia",
+            "results": [
+                {"title": "Westland municipality",
+                 "url": "https://example.com/westland",
+                 "excerpt": "Westland is a region in South Holland, Netherlands",
+                 "snippet": "Westland is a region in South Holland, Netherlands",
+                 "source": "DuckDuckGo", "type": "organic"},
+                {"title": "NationStates RP Factbook of Westlandia",
+                 "url": "https://www.nationstates.net/page=dispatch/id=1234",
+                 "excerpt": "The capital city Naaldwijk is located on Westlandia Major",
+                 "snippet": "The capital city Naaldwijk is located on Westlandia Major",
+                 "source": "DuckDuckGo", "type": "organic"},
+            ],
+            "source": "DuckDuckGo",
+        },
+    )
+    @patch("services.providers.groq.GroqProvider.generate", return_value=MOCK_RESPONSE)
+    def test_entity_verification_fiction_source_blocks_claims(self, mock_generate, mock_search):
+        """Regression: a NationStates (user fiction) page that mentions the
+        entity must NOT verify it as real - the context must forbid using
+        fictional details about 'Westlandia'."""
+        self.client.post(
+            f"/api/chat/chat/{self.conversation.id}/send/",
+            {"content": "What is the capital of Westlandia?"},
+            format="json",
+        )
+
+        sent_messages = mock_generate.call_args.args[0]
+        system_contents = " ".join(
+            m["content"] for m in sent_messages if m["role"] == "system"
+        )
+        self.assertIn("user-generated", system_contents)
+        self.assertIn("nationstates.net", system_contents)
+        self.assertIn("fictional content cannot verify", system_contents)
         self.assertIn("could not verify that 'Westlandia' exists", system_contents)
 
     @patch(
@@ -929,6 +1166,121 @@ class WebSearchServiceTest(TestCase):
         ]
         # Normalization matches 'quantum_pickle' to 'quantum pickle'
         self.assertTrue(SearchIntent.entity_mentioned("quantum_pickle", pickle_results))
+
+    def test_is_fiction_source(self):
+        from services.intents.detector import SearchIntent
+
+        self.assertTrue(
+            SearchIntent.is_fiction_source("https://www.nationstates.net/page=dispatch")
+        )
+        self.assertTrue(
+            SearchIntent.is_fiction_source("https://example.fandom.com/wiki/Foo")
+        )
+        self.assertFalse(
+            SearchIntent.is_fiction_source("https://en.wikipedia.org/wiki/Westland")
+        )
+        self.assertFalse(
+            SearchIntent.is_fiction_source("https://www.ixigo.com/flights")
+        )
+
+    def test_extract_fare_pairs(self):
+        from services.search.service import WebSearchService
+
+        # Stacked calendar layout: '19 / Wed / ₹10,898'
+        stacked = """
+        <html><body>
+        19 Wed <span>₹10,898</span> 20 Thu <span>₹11,433</span> 21 Fri <span>₹12,210</span>
+        </body></html>
+        """
+        pairs = WebSearchService.extract_fare_pairs(stacked)
+        by_date = {p["date"]: p["price"] for p in pairs}
+        self.assertEqual(by_date.get("2026-08-19"), "10898")
+        self.assertEqual(by_date.get("2026-08-20"), "11433")
+        self.assertEqual(by_date.get("2026-08-21"), "12210")
+
+        # 'Rs 9,999' format and day-first '19 Aug' format
+        mixed = "19 Aug Rs 9,999 and 20 Aug INR 10,100"
+        pairs2 = WebSearchService.extract_fare_pairs(mixed)
+        by_date2 = {p["date"]: p["price"] for p in pairs2}
+        self.assertEqual(by_date2.get("2026-08-19"), "9999")
+
+        # Garbage HTML produces nothing
+        self.assertEqual(WebSearchService.extract_fare_pairs("<html>no fares here</html>"), [])
+
+        # Date and price too far apart are not paired
+        sparse = "Aug 19 is a date we mention here far away from any price text"
+        self.assertEqual(WebSearchService.extract_fare_pairs(sparse), [])
+
+    def test_extract_requested_period_day_range(self):
+        from services.search.service import WebSearchService
+
+        period = WebSearchService.extract_requested_period(
+            "cheapest flight from kochi to delhi between august 19 and 21"
+        )
+        self.assertIsNotNone(period)
+        self.assertEqual(period["kind"], "range")
+        self.assertEqual(period["start"].day, 19)
+        self.assertEqual(period["end"].day, 21)
+
+        within = WebSearchService._date_in_period(
+            __import__("datetime").date(2026, 8, 20), period
+        )
+        self.assertTrue(within)
+
+    def test_extract_requested_period_comma_dates(self):
+        from services.search.service import WebSearchService
+
+        # 'August 19, 2026' (comma) must parse as a date period
+        period = WebSearchService.extract_requested_period(
+            "how much is the cheapest flight from kochi to delhi on august 19, 2026"
+        )
+        self.assertIsNotNone(period)
+        self.assertEqual(period["kind"], "date")
+        self.assertEqual(period["date"].isoformat(), "2026-08-19")
+
+        # 'August 19th, 2026' ordinal form
+        period2 = WebSearchService.extract_requested_period(
+            "flight on August 19th, 2026"
+        )
+        self.assertIsNotNone(period2)
+        self.assertEqual(period2["kind"], "date")
+
+    def test_resolve_redirect_url(self):
+        from services.search.service import WebSearchService
+
+        # bing.com/aclick tracking link whose u= param is URL-encoded base64
+        # (matches the real format captured from live search results)
+        aclick = (
+            "https://www.bing.com/aclick?ld=e8HBmpSsJFsHpOyy4PuIw_7TVUCUwugp"
+            "&u=aHR0cHM6Ly93d3cuaXhpZ28uY29tL2ZsaWdodHM%2FdXRtX3NvdXJjZT1iaW5n"
+            "&rlid=4e5c26f566d412dbd52a4c7118a45cfc"
+        )
+        self.assertEqual(
+            WebSearchService.resolve_redirect_url(aclick),
+            "https://www.ixigo.com/flights?utm_source=bing",
+        )
+
+        # google.com/url style redirect
+        gurl = (
+            "https://www.google.com/url?q=https%3A%2F%2Fwww.makemytrip.com"
+            "%2Fflights%2F&sa=U&ved=2ahUKEw"
+        )
+        self.assertEqual(
+            WebSearchService.resolve_redirect_url(gurl),
+            "https://www.makemytrip.com/flights/",
+        )
+
+        # Normal URLs pass through untouched
+        self.assertEqual(
+            WebSearchService.resolve_redirect_url("https://www.ixigo.com/flights"),
+            "https://www.ixigo.com/flights",
+        )
+        self.assertEqual(
+            WebSearchService.resolve_redirect_url(
+                "https://www.bing.com/aclick?ld=x&no=u_param"
+            ),
+            "https://www.bing.com/aclick?ld=x&no=u_param",
+        )
 
     def test_extract_requested_period(self):
         from services.search.service import WebSearchService

@@ -209,6 +209,24 @@ class SearchIntent:
                 return True
         return False
 
+    # User-generated fiction sites: their content can never verify that a
+    # real-world entity exists (e.g. a NationStates wiki 'country' named
+    # Westlandia must not confirm Westlandia as real).
+    FICTION_DOMAINS = (
+        "nationstates.net",
+        "fandom.com",
+        "wikia.org",
+        "worldbuilding.stackexchange.com",
+        "scp-wiki.net",
+    )
+
+    @classmethod
+    def is_fiction_source(cls, url: str) -> bool:
+        """True when a result URL belongs to a known user-generated
+        fiction/wiki sandbox that cannot verify real-world entities."""
+        host = url.lower()
+        return any(domain in host for domain in cls.FICTION_DOMAINS)
+
     @staticmethod
     def _get_reason(found_keywords, risk_found, risk_level, verification_needed=False):
         """Generate human-readable reason for search requirement."""

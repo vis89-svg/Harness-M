@@ -229,6 +229,7 @@ class AIService:
                 entity_note = self._check_entity_verification(
                     intent, user_content, search_results
                 )
+                fare_note = self._enrich_fare_pages(search_results, period, lower_query)
                 formatted = self.search_service.format_results_for_ai(search_results)
 
                 stale_note = (
@@ -273,7 +274,7 @@ class AIService:
                         + weather_context
                         + "\n"
                         "Current information from live web search (query: "
-                        f"{resolved_query}):\n{formatted}{stale_note}{status_note}{period_note}{entity_note}\n\n"
+                        f"{resolved_query}):\n{formatted}{stale_note}{status_note}{period_note}{entity_note}{fare_note}\n\n"
                         "Instructions: Prefer the live weather data above when "
                         "answering weather questions - it is observed data, more "
                         "reliable than web snippets. For weather answers, present "
@@ -318,7 +319,11 @@ class AIService:
                         "'give me a specific September date, or a range like "
                         "Sept 1-30, and I can compare fares for those "
                         "dates') - do not fall back to generic 'open a "
-                        "flight aggregator' advice. UNKNOWN != FALSE: if you "
+                        "flight aggregator' advice. When evidence includes both a "
+                        "generic starting fare and date-specific fares (for "
+                        "example the 'Dated fares from source pages' block), "
+                        "prefer the date-specific fares and name the "
+                        "cheapest verified date. UNKNOWN != FALSE: if you "
                         "cannot verify that an entity (country, library, "
                         "product, person) exists, do not describe it as "
                         "factual and do not claim it does not exist - say "
@@ -400,20 +405,38 @@ class AIService:
         - News-ranking questions ("biggest stories", "top 5 headlines") run
           several targeted searches that are merged and deduped by domain so
           the model can rank by cross-source repetition.
+        - Month-period fare queries get an extra 'cheapest day' search so
+          fare-calendar snippets have a chance to surface (search breadth).
         - Everything else uses a single search (date-anchored unless the
           query already carries a concrete future date).
         """
         import re as re_mod
 
-        news_ranking = re_mod.search(
-            r"(biggest|largest|top\s+\d+|major)\b.{0,40}"
-            r"\b(news|stories|headlines)\b"
-            r"|\b(news|stories|headlines)\b.{0,40}"
-            r"\b(biggest|largest|top\s+\d+|major)\b",
-            lower_query,
-        )
-        if news_ranking and not weather_service.is_weather_query(resolved_query):
-            return self._search_news_ranked(resolved_query, now)
+        if not weather_service.is_weather_query(resolved_query):
+            news_ranking = re_mod.search(
+                r"(biggest|largest|top\s+\d+|major)\b.{0,40}"
+                r"\b(news|stories|headlines)\b"
+                r"|\b(news|stories|headlines)\b.{0,40}"
+                r"\b(biggest|largest|top\s+\d+|major)\b",
+                lower_query,
+            )
+            if news_ranking:
+                return self._search_merged([
+                    resolved_query,
+                    f"{resolved_query} headlines today",
+                    f"{resolved_query} {now.strftime('%B %Y').lower()}",
+                ])
+
+            is_fare_query = re_mod.search(
+                r"\b(flight|flights|fare|fares|price|ticket|cheapest|airline)\b",
+                lower_query,
+            )
+            if is_fare_query and period and period.get("kind") == "month":
+                return self._search_merged([
+                    resolved_query,
+                    f"{resolved_query} cheapest day "
+                    f"{self.search_service.period_label(period)}",
+                ])
 
         has_concrete_date = any(
             marker in lower_query
@@ -426,16 +449,11 @@ class AIService:
             freshness_days=7,
         )
 
-    def _search_news_ranked(self, resolved_query, now):
-        """Run several targeted searches for news-ranking questions, merge
-        the results and dedupe by domain. Returns a search_results dict."""
+    def _search_merged(self, variants):
+        """Run several targeted searches, merge the results and dedupe by
+        domain. Returns a search_results dict."""
         from urllib.parse import urlparse
 
-        variants = [
-            resolved_query,
-            f"{resolved_query} headlines today",
-            f"{resolved_query} {now.strftime('%B %Y').lower()}",
-        ]
         merged, seen_domains, stale_total, any_error = [], set(), 0, None
         for variant in variants:
             res = self.search_service.search(
@@ -456,14 +474,70 @@ class AIService:
             if len(merged) >= 8:
                 break
         if not merged and any_error:
-            return {"error": any_error, "query": resolved_query, "results": []}
+            return {"error": any_error, "query": variants[0], "results": []}
         return {
-            "query": resolved_query,
+            "query": variants[0],
             "results": merged,
             "source": "DuckDuckGo",
             "stale_results_dropped": stale_total,
             "note": " (results merged from multiple targeted searches)",
         }
+
+    def _enrich_fare_pages(self, search_results, period, lower_query):
+        """Targeted enrichment layer for date-constrained fare queries.
+
+        Fetches up to 2 source pages from the kept results (preferring fare
+        aggregators), extracts dated fares with the deterministic parser,
+        keeps only fares inside the requested period, and formats them as an
+        [IN-PERIOD] evidence block. Any failure returns '' so the existing
+        honest grounding behavior is never weakened."""
+        import re as re_mod
+        from urllib.parse import urlparse
+        from datetime import date as date_cls
+
+        if not period or not search_results.get("results"):
+            return ""
+        if not re_mod.search(
+            r"\b(flight|flights|fare|fares|price|ticket|cheapest|airline)\b",
+            lower_query,
+        ):
+            return ""
+
+        preferred_domains = (
+            "ixigo", "makemytrip", "skyscanner", "goindigo", "airindia",
+            "easemytrip", "trip.com", "yatra", "cleartrip", "goibibo",
+        )
+        results = search_results["results"]
+        ordered = sorted(
+            results,
+            key=lambda r: (
+                0 if any(
+                    d in urlparse(
+                        self.search_service.resolve_redirect_url(r.get("url", ""))
+                    ).netloc
+                    for d in preferred_domains
+                ) else 1
+            ),
+        )
+        lines = []
+        for result in ordered[:2]:
+            url = self.search_service.resolve_redirect_url(result.get("url", ""))
+            pairs = self.search_service.fetch_page_fares(url)
+            for pair in pairs:
+                try:
+                    when = date_cls.fromisoformat(pair["date"])
+                except (ValueError, KeyError):
+                    continue
+                if not self.search_service._date_in_period(when, period):
+                    continue
+                lines.append(
+                    f"[IN-PERIOD] Source: {result.get('source', 'web')} "
+                    f"(URL: {url}) | Date: {pair['date']} | "
+                    f"Fare: Rs {pair['price']}"
+                )
+        if not lines:
+            return ""
+        return "\n\nDated fares from source pages:\n" + "\n".join(lines)
 
     def _check_entity_verification(self, intent, user_content, search_results):
         """Deterministic fake-entity guard for verification questions.
@@ -472,7 +546,11 @@ class AIService:
         retrieved results mentions that entity's exact name, the results
         cannot verify it - return a note that forces an honest refusal
         instead of letting the model borrow facts from similar-sounding
-        entities (e.g. 'Westlandia' vs the Dutch region 'Westland')."""
+        entities (e.g. 'Westlandia' vs the Dutch region 'Westland').
+
+        Mentions that come only from user-generated fiction sources (e.g.
+        a NationStates wiki page) also cannot verify a real-world entity,
+        and produce the same forced-refusal note."""
         if not (intent and intent.get("verification_needed")):
             return ""
         from services.intents.detector import SearchIntent
@@ -482,15 +560,35 @@ class AIService:
             return ""
         if not search_results.get("results"):
             return ""
-        if SearchIntent.entity_mentioned(entity, search_results["results"]):
-            return ""
-        return (
-            f"\n\nNOTE: the question asks about '{entity}', but NONE of the "
-            f"search results mention that exact name - they may concern a "
-            f"similar-sounding but different entity. Do not use these results "
-            f"to make any claim about '{entity}'. Say you could not verify "
-            f"that '{entity}' exists and ask for more context."
-        )
+        results = search_results["results"]
+        mention_sources = [
+            r for r in results if SearchIntent.entity_mentioned(entity, [r])
+        ]
+        if not mention_sources:
+            return (
+                f"\n\nNOTE: the question asks about '{entity}', but NONE of the "
+                f"search results mention that exact name - they may concern a "
+                f"similar-sounding but different entity. Do not use these results "
+                f"to make any claim about '{entity}'. Say you could not verify "
+                f"that '{entity}' exists and ask for more context."
+            )
+        fiction_sources = [
+            r for r in mention_sources
+            if SearchIntent.is_fiction_source(r.get("url", ""))
+        ]
+        if len(fiction_sources) == len(mention_sources):
+            domains = ", ".join(
+                sorted({r.get("url", "").split("/")[2] for r in fiction_sources})
+            )
+            return (
+                f"\n\nNOTE: the question asks about '{entity}', and the only "
+                f"search results that mention that name come from user-generated "
+                f"fiction sources ({domains}) - fictional content cannot verify "
+                f"that '{entity}' is real. Do not present anything from those "
+                f"sources as fact about '{entity}'. Say you could not verify "
+                f"that '{entity}' exists and ask for more context."
+            )
+        return ""
 
     def _generate_with_fallback(self, messages, model=None, **kwargs):
         """Generate using the fallback provider chain."""

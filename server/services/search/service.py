@@ -94,7 +94,7 @@ class WebSearchService:
             return {"kind": "month", "month": month_num, "year": year}
 
         # 'week of august 24 2026'
-        week = re.search(r"week of\s+([a-z]+)\s+(\d{1,2})\s+(20\d{2})", text)
+        week = re.search(r"week of\s+([a-z]+)\s+(\d{1,2}),?\s+(20\d{2})", text)
         if week:
             month = cls.MONTHS.get(week.group(1)[:3])
             if month:
@@ -105,8 +105,44 @@ class WebSearchService:
                 if start and start >= today:
                     return {"kind": "week", "start": start, "end": start + timedelta(days=6)}
 
-        # Month + day + year: 'august 19 2026'
-        full_date = re.search(r"([a-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?\s+(20\d{2})", text)
+        # Day range with explicit separator: 'august 19 and 21' / 'august 19-21'
+        day_range = re.search(
+            r"([a-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s*"
+            r"(?:and|to|-)\s*(\d{1,2})(?:st|nd|rd|th)?",
+            text,
+        )
+        if day_range:
+            month = cls.MONTHS.get(day_range.group(1)[:3])
+            if month:
+                try:
+                    start = date(today.year, month, int(day_range.group(2)))
+                    end = date(today.year, month, int(day_range.group(3)))
+                except ValueError:
+                    start = end = None
+                if start and end and end >= start >= today:
+                    return {"kind": "range", "start": start, "end": end}
+
+        # Stripped form after query cleaning removed the separator:
+        # 'between aug 19 21' (the last number must not run into a year)
+        day_range = re.search(
+            r"([a-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?\s+(\d{1,2})(?!\d)",
+            text,
+        )
+        if day_range:
+            month = cls.MONTHS.get(day_range.group(1)[:3])
+            if month:
+                try:
+                    start = date(today.year, month, int(day_range.group(2)))
+                    end = date(today.year, month, int(day_range.group(3)))
+                except ValueError:
+                    start = end = None
+                if start and end and end >= start >= today:
+                    return {"kind": "range", "start": start, "end": end}
+
+        # Month + day + year: 'august 19 2026' / 'august 19, 2026'
+        full_date = re.search(
+            r"([a-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(20\d{2})", text
+        )
         if full_date:
             month = cls.MONTHS.get(full_date.group(1)[:3])
             if month:
@@ -137,13 +173,18 @@ class WebSearchService:
             return f"{month_name[period['month']]} {period['year']}"
         if period["kind"] == "week":
             return f"the week of {month_name[period['start'].month]} {period['start'].day}"
+        if period["kind"] == "range":
+            return (
+                f"{month_name[period['start'].month]} {period['start'].day}-"
+                f"{period['end'].day}, {period['end'].year}"
+            )
         return period["date"].strftime("%B %d, %Y")
 
     @classmethod
     def _date_in_period(cls, when: date, period: Dict[str, Any]) -> bool:
         if period["kind"] == "month":
             return when.year == period["year"] and when.month == period["month"]
-        if period["kind"] == "week":
+        if period["kind"] in ("week", "range"):
             return period["start"] <= when <= period["end"]
         return when == period["date"]
 
@@ -422,7 +463,166 @@ class WebSearchService:
             formatted_parts.append(part)
         
         return "\n\n".join(formatted_parts)
-    
+
+    @classmethod
+    def extract_fare_pairs(cls, html: str) -> List[Dict[str, str]]:
+        """Deterministic date+price extraction from a fare page's HTML.
+
+        Pipeline: embedded JSON/script data -> visible text -> regex
+        fallback. Returns a deduped list of {'date': '2026-08-19',
+        'price': '10,898'} dicts (empty on garbage)."""
+
+        # ---------- candidates: embedded JSON first, then visible text ----------
+        candidates = []
+        for match in re.finditer(
+            r"<script[^>]*type=[\"']application/json[\"'][^>]*>(.*?)</script>",
+            html,
+            re.IGNORECASE | re.DOTALL,
+        ):
+            candidates.append(match.group(1))
+        next_data = re.search(r"__NEXT_DATA__\s*=\s*(\{.*?\})\s*</script>", html, re.DOTALL)
+        if next_data:
+            candidates.append(next_data.group(1))
+        # visible text: strip scripts/styles/tags
+        visible = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=re.IGNORECASE | re.DOTALL)
+        visible = re.sub(r"<[^>]+>", " ", visible)
+        visible = re.sub(r"&nbsp;|&#\d+;|&amp;", " ", visible)
+        candidates.append(visible)
+
+        # ---------- date token patterns ----------
+        month_abbr = r"jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec"
+        patterns = [
+            (re.compile(
+                rf"({month_abbr})[a-z]*\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?"
+                r"(?:,?\s*(20\d{2}))?", re.IGNORECASE
+            ), "month_first"),  # 'Aug 19' / 'Aug 19, 2026'
+            (re.compile(
+                rf"(\d{{1,2}})(?:st|nd|rd|th)?\s+({month_abbr})[a-z]*\.?"
+                r"(?:,?\s*(20\d{2}))?", re.IGNORECASE
+            ), "day_first"),  # '19 Aug 2026'
+            (re.compile(
+                rf"(\d{{1,2}})(?:st|nd|rd|th)?\s*"
+                r"(mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?", re.IGNORECASE
+            ), "weekday_first"),  # '19 Wed' in stacked fare calendars
+            (re.compile(r"(20\d{2})[-/](\d{1,2})[-/](\d{1,2})"), "iso"),
+        ]
+        price_pattern = re.compile(r"(?:₹|rs\.?|inr|rupees?)\s*([\d,]{4,9})", re.IGNORECASE)
+
+        pairs: Dict[tuple, Dict[str, str]] = {}
+        for text in candidates:
+            for date_pat, kind in patterns:
+                for date_match in date_pat.finditer(text):
+                    if kind == "month_first":
+                        month = cls.MONTHS.get(date_match.group(1)[:3].lower())
+                        day = int(date_match.group(2))
+                        year = int(date_match.group(3)) if date_match.group(3) else date.today().year
+                    elif kind == "day_first":
+                        day = int(date_match.group(1))
+                        month = cls.MONTHS.get(date_match.group(2)[:3].lower())
+                        year = int(date_match.group(3)) if date_match.group(3) else date.today().year
+                    elif kind == "weekday_first":
+                        # No month in the text: assume current month, or the
+                        # next one when the day already passed (fare
+                        # calendars list the upcoming ~30 days). The caller's
+                        # period filter drops anything mis-attributed.
+                        today = date.today()
+                        day = int(date_match.group(1))
+                        if day >= today.day:
+                            month, year = today.month, today.year
+                        else:
+                            year = today.year + (1 if today.month == 12 else 0)
+                            month = (today.month % 12) + 1
+                    else:
+                        year, month, day = (
+                            int(date_match.group(1)),
+                            int(date_match.group(2)),
+                            int(date_match.group(3)),
+                        )
+                    if not month:
+                        continue
+                    try:
+                        when = date(year, month, day)
+                    except ValueError:
+                        continue
+
+                    window = text[max(0, date_match.start() - 80): date_match.end() + 80]
+                    price_matches = list(price_pattern.finditer(window))
+                    if not price_matches:
+                        continue
+                    price_match = min(
+                        price_matches,
+                        key=lambda pm: abs(pm.start() - date_match.start()),
+                    )
+                    price = price_match.group(1).replace(",", "")
+                    pairs[(when.isoformat(), price)] = {
+                        "date": when.isoformat(),
+                        "price": price,
+                    }
+        return list(pairs.values())
+
+    @classmethod
+    def resolve_redirect_url(cls, url: str) -> str:
+        """Unwrap search-engine tracking redirects (bing.com/aclick,
+        google.com/url) to the real destination URL.
+
+        The destination is carried in the 'u'/'url' query parameter as
+        base64 text that is itself URL-encoded (unquote -> b64decode ->
+        unquote). Any failure returns the original URL unchanged."""
+        if not url:
+            return ""
+        from urllib.parse import urlparse, parse_qs, unquote as unq
+        import base64
+
+        try:
+            parsed = urlparse(url)
+            if "aclick" in parsed.path:
+                encoded = parse_qs(parsed.query).get("u", [""])[0]
+                if not encoded:
+                    return url
+                b64 = unq(encoded)
+                raw = base64.b64decode(b64 + "=" * (-len(b64) % 4)).decode(
+                    "utf-8", "ignore"
+                )
+                real = unq(raw)
+            elif "google.com" in parsed.netloc and "/url" in parsed.path:
+                # google.com/url carries a plain URL-encoded destination in q=
+                real = unq(parse_qs(parsed.query).get("q", [""])[0])
+            else:
+                return url
+            return real if real.startswith(("http://", "https://")) else url
+        except Exception:
+            return url
+
+    @classmethod
+    def fetch_page_fares(cls, url: str) -> List[Dict[str, str]]:
+        """Targeted enrichment: fetch a fare page and extract dated fares.
+
+        Best-effort only: any failure (network, timeout, block, garbage)
+        returns [] so the caller's existing grounding behavior is never
+        weakened."""
+        if not url:
+            return []
+        try:
+            import requests
+
+            response = requests.get(
+                url,
+                timeout=8,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/126.0 Safari/537.36"
+                    ),
+                    "Accept-Language": "en-IN,en;q=0.9",
+                },
+            )
+            if response.status_code != 200:
+                return []
+            return cls.extract_fare_pairs(response.text)
+        except Exception:
+            return []
+
     @classmethod
     def integrate_with_ai(cls, user_message: str, ai_response_template: str = None) -> Dict[str, Any]:
         """
