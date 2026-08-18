@@ -1,0 +1,370 @@
+from rest_framework import viewsets, permissions, status
+from rest_framework.response import Response
+from rest_framework.decorators import action
+from django.http import StreamingHttpResponse
+from .models import Message
+from .serializers import MessageSerializer
+from conversations.models import Conversation
+from ai.models import AIService
+from memory.services.service import MemoryService
+from embedding.services.message_embedding import MessageEmbeddingService
+
+
+class ChatViewSet(viewsets.ViewSet):
+    permission_classes = [permissions.IsAuthenticated]
+    
+    @action(detail=True, methods=["get"])
+    def messages(self, request, pk=None):
+        """List all messages in a conversation"""
+        conversation = Conversation.objects.get(pk=pk, user=request.user)
+        messages = Message.objects.filter(
+            conversation=conversation
+        ).order_by("created_at")
+        return Response(MessageSerializer(messages, many=True).data)
+    
+    @action(detail=True, methods=["post"])
+    def send(self, request, pk=None):
+        """Send a message and get AI response"""
+        conversation = Conversation.objects.get(pk=pk, user=request.user)
+        
+        # Save user message
+        user_message = Message.objects.create(
+            conversation=conversation,
+            user=request.user,
+            role="user",
+            content=request.data.get("content", ""),
+        )
+        
+        # Generate and store embedding for the user message (Phase 10)
+        MessageEmbeddingService().generate_and_store_embedding(user_message)
+        
+        # Extract and store memories from conversation (Phase 8)
+        MemoryService().extract_from_conversation(conversation)
+        
+        # Build context using recent context + summary pattern
+        ai_service = AIService()
+        
+        # Get AI response
+        response = ai_service.generate(
+            self._build_full_context(conversation, request.user, user_message),
+            conversation=conversation,
+            user=request.user,
+        )
+        
+        # Save assistant response
+        assistant_message = Message.objects.create(
+            conversation=conversation,
+            user=request.user,
+            role="assistant",
+            content=response["content"],
+            model=response.get("model", "openai/gpt-oss-20b"),
+            token_count=response.get("token_count", 0),
+        )
+        
+        # Generate embedding for assistant message (Phase 10)
+        MessageEmbeddingService().generate_and_store_embedding(assistant_message)
+        
+        # Generate title after the first exchange (Phase 23)
+        self._maybe_generate_title(conversation)
+        
+        # Periodically summarize long conversations (Phase 4)
+        self._maybe_summarize_conversation(conversation)
+        
+        serializer = MessageSerializer(assistant_message)
+        return Response(serializer.data)
+    
+    @action(detail=True, methods=["post"])
+    def stream(self, request, pk=None):
+        """Send a message and stream the AI response via Server-Sent Events"""
+        import json
+        
+        conversation = Conversation.objects.get(pk=pk, user=request.user)
+        content = request.data.get("content", "")
+        model = request.data.get("model")
+        
+        # Save user message
+        user_message = Message.objects.create(
+            conversation=conversation,
+            user=request.user,
+            role="user",
+            content=content,
+        )
+        
+        # Generate and store embedding for the user message (Phase 10)
+        MessageEmbeddingService().generate_and_store_embedding(user_message)
+        
+        # Extract and store memories from conversation (Phase 8)
+        MemoryService().extract_from_conversation(conversation)
+        
+        ai_service = AIService()
+        full_context = self._build_full_context(conversation, request.user, user_message)
+        
+        def event_stream():
+            collected = []
+            try:
+                stream = ai_service.stream(full_context, model=model)
+                for chunk in stream:
+                    delta = getattr(chunk.choices[0].delta, "content", None) if getattr(chunk, "choices", None) else None
+                    token = delta or ""
+                    if token:
+                        collected.append(token)
+                        yield f"data: {json.dumps({'delta': token})}\n\n"
+                
+                content_full = "".join(collected)
+                assistant_message = Message.objects.create(
+                    conversation=conversation,
+                    user=request.user,
+                    role="assistant",
+                    content=content_full,
+                    model=model or "openai/gpt-oss-20b",
+                )
+                
+                # Generate embedding for assistant message (Phase 10)
+                MessageEmbeddingService().generate_and_store_embedding(assistant_message)
+                
+                # Generate title after the first exchange (Phase 23)
+                self._maybe_generate_title(conversation)
+                
+                # Periodically summarize long conversations (Phase 4)
+                self._maybe_summarize_conversation(conversation)
+                
+                yield f"data: {json.dumps({'done': True, 'message': MessageSerializer(assistant_message).data})}\n\n"
+            except Exception as e:
+                yield f"data: {json.dumps({'error': str(e)})}\n\n"
+        
+        return StreamingHttpResponse(event_stream(), content_type="text/event-stream")
+    
+    def _build_full_context(self, conversation, user, user_message):
+        """Build the combined context: history + memory + recent + current message."""
+        ai_service = AIService()
+        
+        # Get relevant memories for current message (Phase 9)
+        memory_context = ai_service.memory_service.get_memory_context(
+            user=user,
+            user_message=user_message.content,
+            top_k=3
+        )
+        
+        # Get relevant historical messages using embeddings (Phase 10)
+        historical_context = MessageEmbeddingService().get_relevant_historical(
+            query_text=user_message.content,
+            top_k=3,
+            conversation=conversation
+        )
+        
+        # Format historical messages for AI context
+        historical_messages = []
+        for msg in historical_context:
+            historical_messages.append({
+                "role": msg.role,
+                "content": msg.content
+            })
+        
+        # Build base context
+        context = ai_service.get_context(
+            conversation=conversation,
+            user=user,
+            recent_count=10,
+            include_summary=True,
+            include_memories=False,  # Already handled above
+            include_history=False,
+            max_history_messages=20
+        )
+        
+        # Combine: historical messages + memory context + recent messages + current user message
+        full_context = historical_messages + memory_context + context
+        
+        # Add the current user message to context
+        full_context.append({
+            "role": "user",
+            "content": user_message.content
+        })
+        
+        return full_context
+    
+    @action(detail=True, methods=["post"])
+    def regenerate(self, request, pk=None):
+        """Regenerate the last assistant response in a conversation"""
+        conversation = Conversation.objects.get(pk=pk, user=request.user)
+        
+        from services.regeneration.service import RegenerationService
+        
+        # Find the last user message and its assistant response
+        messages = Message.objects.filter(
+            conversation=conversation
+        ).order_by("created_at")
+        
+        last_user_message = messages.filter(role="user").order_by("-created_at").first()
+        last_assistant_message = messages.filter(role="assistant").order_by("-created_at").first()
+        
+        if not last_user_message or not last_assistant_message:
+            return Response(
+                {"error": "No exchange to regenerate"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        
+        model = request.data.get("model")
+        temperature = request.data.get("temperature")
+        
+        regeneration_service = RegenerationService(ai_service=AIService())
+        result = regeneration_service.regenerate_response(
+            conversation=conversation,
+            original_user_message=last_user_message.content,
+            original_assistant_message=last_assistant_message.content,
+            model=model,
+            temperature=temperature,
+        )
+        
+        if not result.get("success"):
+            return Response(
+                {"error": result.get("error", "Regeneration failed")},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        
+        # Update the assistant message with the regenerated content
+        last_assistant_message.content = result["regenerated_content"]
+        last_assistant_message.model = result.get("model", last_assistant_message.model)
+        last_assistant_message.token_count = result.get("token_count", 0)
+        last_assistant_message.save()
+        
+        return Response({
+            "message": MessageSerializer(last_assistant_message).data,
+            "regenerated": True,
+        })
+    
+    @action(detail=True, methods=["post"])
+    def edit(self, request, pk=None):
+        """Edit a previous user message and regenerate from that point"""
+        conversation = Conversation.objects.get(pk=pk, user=request.user)
+        
+        from services.editing.service import EditingService
+        
+        message_id = request.data.get("message_id")
+        new_content = request.data.get("new_content")
+        
+        if not message_id or not new_content:
+            return Response(
+                {"error": "message_id and new_content are required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        
+        editing_service = EditingService(ai_service=AIService(), conversation_service=None)
+        result = editing_service.edit_message(
+            conversation=conversation,
+            message_id=message_id,
+            new_content=new_content,
+            user_id=request.user.id,
+        )
+        
+        if not result.get("success"):
+            error = result.get("error", "Edit failed")
+            code = (
+                status.HTTP_404_NOT_FOUND
+                if "not found" in error.lower()
+                else status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+            return Response({"error": error}, status=code)
+        
+        # Delete messages after the edited message and create a new assistant response
+        edited_message = Message.objects.get(
+            id=message_id, conversation=conversation, user=request.user
+        )
+        Message.objects.filter(
+            conversation=conversation,
+            created_at__gt=edited_message.created_at,
+        ).delete()
+        
+        assistant_message = Message.objects.create(
+            conversation=conversation,
+            user=request.user,
+            role="assistant",
+            content=result["regenerated_response"],
+            model=result.get("model", "openai/gpt-oss-20b"),
+            token_count=result.get("token_count", 0),
+        )
+        
+        MessageEmbeddingService().generate_and_store_embedding(assistant_message)
+        
+        return Response({
+            "message": MessageSerializer(assistant_message).data,
+            "edited": True,
+        })
+    
+    def _maybe_generate_title(self, conversation):
+        """Generate a title after the first exchange (Phase 23)"""
+        if conversation.title != "New Chat":
+            return
+        
+        from chat.models import Message
+        
+        messages = list(Message.objects.filter(
+            conversation=conversation
+        ).order_by("created_at")[:8])
+        
+        if not messages:
+            return
+        
+        message_dicts = [{"role": m.role, "content": m.content} for m in messages]
+        
+        try:
+            ai_service = AIService()
+            title = ai_service.generate_title(message_dicts)
+            if title and title != "New Chat":
+                conversation.title = title
+                conversation.save()
+        except Exception:
+            pass
+    
+    def _maybe_summarize_conversation(self, conversation):
+        """Summarize conversation if it gets too long (Phase 4)"""
+        from chat.models import Message
+        
+        message_count = Message.objects.filter(
+            conversation=conversation
+        ).count()
+        
+        # Summarize if more than 50 messages
+        if message_count > 50:
+            messages = Message.objects.filter(
+                conversation=conversation
+            ).order_by("created_at")
+            
+            ai_service = AIService()
+            summary = ai_service.summarize_conversation(messages=messages)
+            
+            # Store summary (in a real app, this would go to Supabase)
+            # For now, we just acknowledge it
+            print(f"Conversation summarized: {summary['topic']}")
+    
+    def _get_ai_response(self, conversation, user_content):
+        """Call Groq API with conversation context"""
+        from services.providers.groq import GroqProvider
+        
+        # Retrieve conversation history
+        messages = Message.objects.filter(
+            conversation=conversation
+        ).order_by("created_at")
+        
+        # Build messages for Groq
+        groq_messages = []
+        for msg in messages:
+            groq_messages.append({
+                "role": msg.role,
+                "content": msg.content,
+            })
+        
+        # Add system prompt
+        groq_messages.insert(0, {
+            "role": "system",
+            "content": "You are a helpful AI assistant. Keep responses concise.",
+        })
+        
+        # Call Groq
+        provider = GroqProvider()
+        response = provider.generate(groq_messages)
+        
+        return {
+            "content": response["content"],
+            "model": response.get("model", "openai/gpt-oss-20b"),
+            "token_count": response.get("token_count", 0),
+        }
