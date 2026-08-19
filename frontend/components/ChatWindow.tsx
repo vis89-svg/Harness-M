@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { chat, files } from "@/lib/api";
+import { chat, files, API_URL } from "@/lib/api";
 import type { Message, UploadedFile } from "@/lib/types";
 
 const MODELS = [
@@ -30,6 +30,7 @@ export default function ChatWindow({ conversationId, onTitleChanged }: ChatWindo
   const [editing, setEditing] = useState<EditingState | null>(null);
   const [pendingFile, setPendingFile] = useState<UploadedFile | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [downloading, setDownloading] = useState<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [prevConversationId, setPrevConversationId] = useState(conversationId);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -75,6 +76,32 @@ export default function ChatWindow({ conversationId, onTitleChanged }: ChatWindo
 
   const convId: number = conversationId;
 
+  async function handleDownload(fileId: number, fallbackName: string) {
+    if (downloading !== null) return;
+    setDownloading(fileId);
+    try {
+      const { blob, filename } = await files.download(fileId);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename || fallbackName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Download failed");
+    } finally {
+      setDownloading(null);
+    }
+  }
+
+  async function handleDownloadFromUrl(path: string) {
+    const match = path.match(/\/files\/(\d+)\/download\/?$/);
+    if (!match) return;
+    await handleDownload(Number(match[1]), "spreadsheet.xlsx");
+  }
+
   async function handleSend(e?: React.FormEvent) {
     e?.preventDefault();
     const content = input.trim();
@@ -95,6 +122,7 @@ export default function ChatWindow({ conversationId, onTitleChanged }: ChatWindo
       model: model,
       token_count: 0,
       created_at: new Date().toISOString(),
+      attached_name: pendingFile?.name,
     };
     setMessages((prev) => [...prev, tempUser]);
     setStreamingText("");
@@ -203,6 +231,7 @@ export default function ChatWindow({ conversationId, onTitleChanged }: ChatWindo
             onEditCancel={() => setEditing(null)}
             onEditSave={handleEditSave}
             onRegenerate={() => handleRegenerate(m.id)}
+            onDownload={handleDownloadFromUrl}
             busy={busy}
           />
         ))}
@@ -227,13 +256,14 @@ export default function ChatWindow({ conversationId, onTitleChanged }: ChatWindo
         {pendingFile && (
           <div className="mb-2 flex items-center gap-2 rounded-lg bg-indigo-50 px-3 py-1.5 text-xs text-indigo-700">
             <span className="truncate">Attached: {pendingFile.name}</span>
-            <a
-              href={files.downloadUrl(pendingFile.id)}
-              download
+            <button
+              type="button"
+              onClick={() => handleDownload(pendingFile.id, pendingFile.name)}
               className="shrink-0 underline hover:text-indigo-900"
+              title="Download file"
             >
-              download
-            </a>
+              {downloading === pendingFile.id ? "downloading…" : "download"}
+            </button>
             <button
               type="button"
               onClick={() => setPendingFile(null)}
@@ -301,6 +331,7 @@ interface MessageBubbleProps {
   onEditCancel: () => void;
   onEditSave: () => void;
   onRegenerate: () => void;
+  onDownload: (path: string) => void;
   busy: boolean;
 }
 
@@ -313,9 +344,36 @@ function MessageBubble({
   onEditCancel,
   onEditSave,
   onRegenerate,
+  onDownload,
   busy,
 }: MessageBubbleProps) {
   const isUser = message.role === "user";
+  const [copied, setCopied] = useState(false);
+
+  function toTsv(): string {
+    const lines: string[] = [];
+    if (message.table_headers?.length) {
+      lines.push(message.table_headers.join("\t"));
+    }
+    (message.table_rows ?? []).forEach((row) =>
+      lines.push(row.map((cell) => String(cell)).join("\t")),
+    );
+    return lines.join("\n");
+  }
+
+  async function handleCopyTable() {
+    try {
+      await navigator.clipboard.writeText(toTsv());
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // clipboard unavailable - ignore
+    }
+  }
+
+  const downloadHref = message.download_url
+    ? `${API_URL}${message.download_url}`
+    : null;
 
   return (
     <div className={`flex gap-3 ${isUser ? "justify-end" : "justify-start"}`}>
@@ -336,7 +394,95 @@ function MessageBubble({
               className="w-full resize-none rounded-lg border border-gray-300 px-2 py-1 text-sm text-gray-900 focus:outline-none"
             />
           ) : (
-            message.content
+            <>
+              {message.content}
+              {isUser && message.attached_name && (
+                <div
+                  className="mt-1.5 flex items-center gap-1 text-xs opacity-80"
+                  title="Attached file"
+                >
+                  <svg
+                    className="h-3.5 w-3.5 shrink-0"
+                    viewBox="0 0 20 20"
+                    fill="currentColor"
+                  >
+                    <path d="M9 2a2 2 0 0 0-2 2v9.5a3.5 3.5 0 0 0 7 0V5h-1v8.5a2.5 2.5 0 0 1-5 0V4a1 1 0 0 1 2 0v9a.5.5 0 0 0 1 0V4a2 2 0 0 0-2-2z" />
+                  </svg>
+                  <span className="truncate">{message.attached_name}</span>
+                </div>
+              )}
+            </>
+          )}
+
+          {!isUser && message.table_headers && (
+            <div className="mt-2 overflow-hidden rounded-lg border border-gray-200 bg-white">
+              <div className="max-h-64 overflow-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="bg-gray-50 text-left">
+                      {message.table_headers.map((h, i) => (
+                        <th
+                          key={i}
+                          className="px-3 py-2 font-semibold text-gray-600"
+                        >
+                          {String(h)}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(message.table_rows ?? []).map((row, ri) => (
+                      <tr key={ri} className={ri % 2 ? "bg-gray-50" : "bg-white"}>
+                        {row.map((cell, ci) => (
+                          <td key={ci} className="px-3 py-1.5 text-gray-700">
+                            {String(cell)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="flex items-center justify-end gap-2 border-t border-gray-100 px-3 py-1.5">
+                <button
+                  onClick={handleCopyTable}
+                  title="Copy table (TSV, pasteable into Excel)"
+                  className="flex items-center gap-1 rounded px-2 py-1 text-xs text-gray-500 hover:bg-gray-100 hover:text-indigo-600"
+                >
+                  {copied ? (
+                    <span className="text-green-600">Copied!</span>
+                  ) : (
+                    <>
+                      <svg
+                        className="h-3.5 w-3.5"
+                        viewBox="0 0 20 20"
+                        fill="currentColor"
+                      >
+                        <path d="M8 2a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V6.414A2 2 0 0 0 17.414 5L14 1.586A2 2 0 0 0 12.586 1H8zm6 5h2.586L13 4.414V7h1z" />
+                      </svg>
+                      Copy
+                    </>
+                  )}
+                </button>
+                {downloadHref && (
+                  <button
+                    onClick={() => onDownload(downloadHref)}
+                    title="Download spreadsheet"
+                    className="flex items-center gap-1 rounded px-2 py-1 text-xs text-gray-500 hover:bg-gray-100 hover:text-indigo-600"
+                  >
+                    <svg
+                      className="h-3.5 w-3.5"
+                      viewBox="0 0 20 20"
+                      fill="currentColor"
+                    >
+                      <path d="M10 3a1 1 0 0 1 1 1v7.586l2.293-2.293a1 1 0 1 1 1.414 1.414l-4 4a1 1 0 0 1-1.414 0l-4-4a1 1 0 1 1 1.414-1.414L9 11.586V4a1 1 0 0 1 1-1z" />
+                      <path d="M3 15a1 1 0 0 1 1 1v1h12v-1a1 1 0 1 1 2 0v1a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-1a1 1 0 0 1 1-1z" />
+                    </svg>
+                    Download
+                  </button>
+                )}
+              </div>
+            </div>
           )}
         </div>
 

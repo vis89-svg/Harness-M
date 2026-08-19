@@ -30,6 +30,8 @@ class Message(models.Model):
     table_headers = models.JSONField(null=True, blank=True)
     table_rows = models.JSONField(null=True, blank=True)
     download_url = models.CharField(max_length=512, blank=True, default="")
+    # Name of the file attached to this message (if any)
+    attached_name = models.CharField(max_length=255, blank=True, default="")
 
     class Meta:
         ordering = ["created_at"]

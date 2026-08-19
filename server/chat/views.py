@@ -33,6 +33,7 @@ class ChatViewSet(viewsets.ViewSet):
             user=request.user,
             role="user",
             content=request.data.get("content", ""),
+            attached_name=self._resolve_attached_name(request),
         )
         
         # Generate and store embedding for the user message (Phase 10)
@@ -91,6 +92,7 @@ class ChatViewSet(viewsets.ViewSet):
         conversation = Conversation.objects.get(pk=pk, user=request.user)
         content = request.data.get("content", "")
         model = request.data.get("model")
+        attached_name = self._resolve_attached_name(request)
         
         # Save user message
         user_message = Message.objects.create(
@@ -98,6 +100,7 @@ class ChatViewSet(viewsets.ViewSet):
             user=request.user,
             role="user",
             content=content,
+            attached_name=attached_name,
         )
         
         # Generate and store embedding for the user message (Phase 10)
@@ -140,6 +143,9 @@ class ChatViewSet(viewsets.ViewSet):
                     role="assistant",
                     content=content_full,
                     model=model or "openai/gpt-oss-20b",
+                    table_headers=table_meta.get("table_headers") if table_meta else None,
+                    table_rows=table_meta.get("table_rows") if table_meta else None,
+                    download_url=table_meta.get("download_url", "") if table_meta else "",
                 )
                 
                 # Generate embedding for assistant message (Phase 10)
@@ -157,6 +163,18 @@ class ChatViewSet(viewsets.ViewSet):
         
         return StreamingHttpResponse(event_stream(), content_type="text/event-stream")
     
+    def _resolve_attached_name(self, request):
+        """Return the original filename of the attached file, or ''."""
+        file_id = request.data.get("file_id")
+        if not file_id:
+            return ""
+        try:
+            from files.models import File
+            file = File.objects.get(pk=file_id, user=request.user, deleted=False)
+            return file.original_name
+        except File.DoesNotExist:
+            return ""
+
     def _build_full_context(self, conversation, user, user_message):
         """Build the combined context: history + memory + recent + current message."""
         ai_service = AIService()
@@ -248,6 +266,10 @@ class ChatViewSet(viewsets.ViewSet):
         last_assistant_message.content = result["regenerated_content"]
         last_assistant_message.model = result.get("model", last_assistant_message.model)
         last_assistant_message.token_count = result.get("token_count", 0)
+        # Regeneration is a plain LLM call - clear any spreadsheet card
+        last_assistant_message.table_headers = None
+        last_assistant_message.table_rows = None
+        last_assistant_message.download_url = ""
         last_assistant_message.save()
         
         return Response({

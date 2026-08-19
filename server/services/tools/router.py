@@ -86,6 +86,19 @@ class ToolRouter:
         text = user_content.strip()
         lower = text.lower()
 
+        # An explicitly attached file is authoritative: any question that is
+        # not a calculator/datetime query is answered from that document.
+        if attached_file_id:
+            is_calc = any(p.search(lower) for p in self.CALCULATOR_PATTERNS)
+            is_dt = any(p.search(lower) for p in self.DATETIME_PATTERNS)
+            if not is_calc and not is_dt:
+                action = self._route_document(text, user, attached_file_id)
+                if action:
+                    return action
+            if not is_calc and is_dt:
+                pass  # datetime wins over document for time questions
+            # fall through to normal pattern routing below
+
         # Document questions first (they are unambiguous and authoritative)
         if any(p.search(lower) for p in self.DOCUMENT_PATTERNS):
             action = self._route_document(text, user, attached_file_id)
@@ -139,14 +152,24 @@ class ToolRouter:
             except File.DoesNotExist:
                 file = None
             if file:
-                return {"tool": "file_document", "file_id": file.id, "file": file}
+                return {
+                    "tool": "file_document",
+                    "file_id": file.id,
+                    "file": file,
+                    "query": text,
+                }
             return None
         file = File.objects.filter(user=user, deleted=False).order_by(
             "-uploaded_at", "-id"
         ).first()
         if not file:
             return None
-        return {"tool": "file_document", "file_id": file.id, "file": file}
+        return {
+            "tool": "file_document",
+            "file_id": file.id,
+            "file": file,
+            "query": text,
+        }
 
     @staticmethod
     def _format_block(tool_name: str, result: Dict[str, Any], rule: str) -> str:

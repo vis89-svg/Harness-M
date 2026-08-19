@@ -70,7 +70,13 @@ class FileProcessor:
         return processor(file_path)
     
     def _process_pdf(self, file_path: str) -> Dict[str, Any]:
-        """Process PDF file and extract text with page references."""
+        """Process PDF file and extract text with page references.
+
+        Pages containing real tables are emitted as "TABLE row:" lines that
+        keep every cell including unit headers (e.g. "Amount (₹ lakh)")
+        attached to the row, so downstream consumers never lose column
+        units. Prose is extracted alongside with page markers.
+        """
         text_parts = []
         chunks = []
         page_count = 0
@@ -80,19 +86,47 @@ class FileProcessor:
                 with pdfplumber.open(file_path) as pdf:
                     page_count = len(pdf.pages)
                     for i, page in enumerate(pdf.pages):
+                        part_lines = []
+                        try:
+                            table = page.extract_table()
+                            if table and len(table) >= 2:
+                                for row in table:
+                                    cells = [
+                                        (c or "").strip().replace("|", "/")
+                                        for c in row
+                                    ]
+                                    if any(cells):
+                                        part_lines.append(
+                                            "TABLE row: " + " | ".join(cells)
+                                        )
+                        except Exception:
+                            pass
                         try:
                             page_text = page.extract_text()
                         except Exception:
                             page_text = None
                         if page_text and page_text.strip():
-                            text_parts.append(f"[Page {i + 1}]\n{page_text}")
+                            if part_lines:
+                                part_lines.append("---")
+                                part_lines.append(page_text)
+                            else:
+                                part_lines.append(page_text)
+                        if part_lines:
+                            text_parts.append(
+                                f"[Page {i + 1}]\n" + "\n".join(part_lines)
+                            )
             else:
                 from pypdf import PdfReader
 
                 reader = PdfReader(file_path)
                 page_count = len(reader.pages)
                 for i, page in enumerate(reader.pages):
-                    page_text = page.extract_text() or ""
+                    try:
+                        page_text = page.extract_text(
+                            extraction_mode="layout"
+                        ) or ""
+                    except Exception:
+                        page_text = page.extract_text() or ""
                     if page_text.strip():
                         text_parts.append(f"[Page {i + 1}]\n{page_text}")
         except Exception as e:

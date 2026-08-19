@@ -213,6 +213,26 @@ class ToolRouterTest(TestCase):
         self.assertEqual(action["tool"], "file_document")
         self.assertEqual(action["file_id"], attached.id)
 
+    def test_attached_file_answers_plain_questions(self):
+        """An explicit attachment is authoritative even without a file noun."""
+        self.create_file("a.txt", b"first")
+        attached = self.create_file("b.txt", b"second")
+        action = self.router.route(
+            "what are the main points", user=self.user,
+            attached_file_id=attached.id,
+        )
+        self.assertEqual(action["tool"], "file_document")
+        self.assertEqual(action["file_id"], attached.id)
+
+    def test_attached_file_does_not_hijack_calculator(self):
+        """Math questions stay deterministic even when a file is attached."""
+        attached = self.create_file("b.txt", b"second")
+        action = self.router.route(
+            "what is 2+2", user=self.user, attached_file_id=attached.id,
+        )
+        self.assertEqual(action["tool"], "calculator")
+        self.assertEqual(action["result"]["result"], 4)
+
     def test_document_without_file(self):
         self.assertIsNone(
             self.router.route("summarize my pdf", user=self.user)
@@ -394,6 +414,23 @@ class ChatToolFlowTest(TestCase):
         self.assert_tool_block_in_request(mock_generate, "Uploaded document: expenses.csv")
 
     @patch("services.providers.groq.GroqProvider.generate", return_value=MOCK_RESPONSE)
+    def test_attached_file_answers_plain_question(self, mock_generate):
+        """Attaching a file + a plain question must use the document, and the
+        user message records the attachment name."""
+        uploaded = self.upload_file(name="notes.csv", content=b"Topic,Detail\nBudget,1200\n")
+        resp = self.client.post(
+            f"/api/chat/chat/{self.conversation.id}/send/",
+            {"content": "what are the main points", "file_id": uploaded["id"]},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assert_tool_block_in_request(mock_generate, "Uploaded document: notes.csv")
+        user_msg = Message.objects.filter(
+            conversation=self.conversation, role="user"
+        ).latest("created_at")
+        self.assertEqual(user_msg.attached_name, "notes.csv")
+
+    @patch("services.providers.groq.GroqProvider.generate", return_value=MOCK_RESPONSE)
     def test_calculator_routes_and_grounds(self, mock_generate):
         """Calculator answers are deterministic - no LLM call, exact value."""
         resp = self.client.post(
@@ -465,7 +502,99 @@ class ChatToolFlowTest(TestCase):
         file = File.objects.filter(user=self.user).latest("uploaded_at")
         self.assertEqual(file.ext, "xlsx")
         self.assertGreater(file.size, 0)
-        self.assert_tool_block_in_request(mock_generate, "Download URL:")
+        # Deterministic spreadsheet card: fixed sentence + structured table,
+        # no second LLM call for phrasing.
+        self.assertEqual(resp.data["content"], "Your spreadsheet is ready below.")
+        self.assertEqual(resp.data["table_headers"], ["Date", "Amount"])
+        self.assertEqual(
+            resp.data["table_rows"],
+            [["2026-08-01", 250], ["2026-08-02", 1500]],
+        )
+        self.assertEqual(
+            resp.data["download_url"], f"/api/files/{file.id}/download/"
+        )
+        mock_generate.assert_called_once()
+
+    @patch("services.providers.groq.GroqProvider.generate")
+    def test_xlsx_stream_emits_table_meta(self, mock_generate):
+        """The streaming xlsx path stores the table card on the message."""
+        spec = json.dumps({
+            "sheet": "Expenses",
+            "headers": ["Date", "Amount"],
+            "rows": [["2026-08-01", 250]],
+        })
+        mock_generate.return_value = {
+            "content": spec,
+            "model": "openai/gpt-oss-20b",
+            "token_count": 5,
+        }
+        response = self.client.post(
+            f"/api/chat/chat/{self.conversation.id}/stream/",
+            {"content": "create an excel expense tracker"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        body = b"".join(response.streaming_content).decode()
+        self.assertIn('data: {"delta": "Your spreadsheet is ready below."}', body)
+        self.assertIn('"done": true', body)
+        assistant = Message.objects.filter(
+            conversation=self.conversation, role="assistant"
+        ).latest("created_at")
+        self.assertEqual(assistant.table_headers, ["Date", "Amount"])
+        self.assertEqual(assistant.table_rows, [["2026-08-01", 250]])
+        self.assertTrue(assistant.download_url.startswith("/api/files/"))
+        mock_generate.assert_called_once()
+
+    @patch("services.providers.groq.GroqProvider.generate", return_value=MOCK_RESPONSE)
+    def test_doc_block_preserves_units_and_rules(self, mock_generate):
+        """The document block quotes units verbatim and carries the
+        unit/roadmap/caveat grounding rules."""
+        txt = (
+            "Amount (\u20b9 lakh)\n"
+            "Gross booking value 482.0\n"
+            "Driver payouts 338.4\n"
+        )
+        uploaded = self.client.post(
+            "/api/files/",
+            {"file": SimpleUploadedFile("fin.txt", txt.encode(), content_type="text/plain")},
+            format="multipart",
+        ).json()
+        resp = self.client.post(
+            f"/api/chat/chat/{self.conversation.id}/send/",
+            {"content": "what is the gross booking value", "file_id": uploaded["id"]},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assert_tool_block_in_request(mock_generate, "482.0")
+        self.assert_tool_block_in_request(mock_generate, "lakh")
+        self.assert_tool_block_in_request(mock_generate, "UNITS")
+        self.assert_tool_block_in_request(mock_generate, "never merge a number")
+
+    @patch("services.providers.groq.GroqProvider.generate", return_value=MOCK_RESPONSE)
+    def test_doc_block_selects_pages_beyond_cap(self, mock_generate):
+        """Documents over the char cap inject the pages matching the
+        question, so buried caveats stay reachable."""
+        filler = "operational metrics " * 3000
+        caveat = (
+            "The team attributes the W3/W4 operational changes primarily to "
+            "a temporary shortage of drivers in the Coastal zone, although "
+            "this attribution has not yet been independently verified."
+        )
+        uploaded = self.client.post(
+            "/api/files/",
+            {"file": SimpleUploadedFile(
+                "big.txt", (filler + caveat).encode(), content_type="text/plain"
+            )},
+            format="multipart",
+        ).json()
+        resp = self.client.post(
+            f"/api/chat/chat/{self.conversation.id}/send/",
+            {"content": "what has not yet been independently verified",
+             "file_id": uploaded["id"]},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assert_tool_block_in_request(mock_generate, "independently verified")
 
     @patch("services.providers.groq.GroqProvider.generate")
     def test_rate_limited_response_gets_friendly_message(self, mock_generate):

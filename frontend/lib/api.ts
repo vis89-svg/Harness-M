@@ -113,6 +113,29 @@ export const files = {
   remove: (id: number) =>
     apiFetch<{ deleted: boolean }>(`/api/files/${id}/`, { method: "DELETE" }),
   downloadUrl: (id: number) => `${API_URL}/api/files/${id}/download/`,
+  download: async (id: number): Promise<{ blob: Blob; filename: string }> => {
+    const headers: Record<string, string> = {};
+    const token = getToken();
+    if (token) headers.Authorization = `Token ${token}`;
+    const res = await fetch(`${API_URL}/api/files/${id}/download/`, {
+      headers,
+    });
+    if (!res.ok) {
+      let detail = `Download failed (${res.status})`;
+      try {
+        const body = await res.json();
+        detail = body.detail ?? body.error ?? detail;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(res.status, detail);
+    }
+    let filename = `download-${id}.xlsx`;
+    const disposition = res.headers.get("Content-Disposition") ?? "";
+    const match = disposition.match(/filename="?([^"]+)"?/);
+    if (match) filename = match[1];
+    return { blob: await res.blob(), filename };
+  },
 };
 
 export const chat = {

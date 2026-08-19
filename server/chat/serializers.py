@@ -9,4 +9,5 @@ class MessageSerializer(serializers.ModelSerializer):
             "id", "conversation", "role", "content",
             "model", "token_count", "created_at",
             "table_headers", "table_rows", "download_url",
+            "attached_name",
         ]

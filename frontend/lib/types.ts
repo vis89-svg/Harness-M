@@ -22,6 +22,10 @@ export interface Message {
   model: string;
   token_count: number;
   created_at: string;
+  table_headers?: (string | number)[] | null;
+  table_rows?: (string | number)[][] | null;
+  download_url?: string | null;
+  attached_name?: string | null;
 }
 
 export interface UploadedFile {

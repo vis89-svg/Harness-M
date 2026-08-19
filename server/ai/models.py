@@ -269,31 +269,47 @@ class AIService:
             "the form:\n{{\"sheet\": \"<name>\", \"headers\": [\"A\", \"B\"], "
             "\"rows\": [[...], [...]]}}\nDesign sensible sample data for the "
             "request. Keep it under 30 rows. Include a 'Date' header for "
-            "trackers. Numbers as numbers, text as strings."
+            "trackers. Numbers as numbers, text as strings.\n"
+            "IMPORTANT: 'headers' MUST be descriptive column names derived "
+            "from the request (e.g. Item, Category, Cost) and MUST be present."
         )
-        try:
-            raw = self._generate_with_reliability(
-                self.provider,
-                [
-                    {"role": "system", "content": "You output JSON only."},
-                    {"role": "user", "content": spec_prompt.format(
-                        q=user_content[:500])},
-                ],
-                model="openai/gpt-oss-20b",
-                temperature=0.2,
-            )
-            content = raw if isinstance(raw, str) else raw.get("content", "")
-            cleaned = re_mod.sub(
-                r"^```json\s*|^```\s*|```\s*$", "", content.strip(),
-                flags=re_mod.IGNORECASE,
-            )
-            spec = json.loads(cleaned)
-        except Exception:
+        spec = None
+        for attempt in range(2):
+            try:
+                raw = self._generate_with_reliability(
+                    self.provider,
+                    [
+                        {"role": "system", "content": "You output JSON only."},
+                        {"role": "user", "content": spec_prompt.format(
+                            q=user_content[:500])},
+                    ],
+                    model="openai/gpt-oss-20b",
+                    temperature=0.2,
+                )
+                content = raw if isinstance(raw, str) else raw.get("content", "")
+                cleaned = re_mod.sub(
+                    r"^```json\s*|^```\s*|```\s*$", "", content.strip(),
+                    flags=re_mod.IGNORECASE,
+                )
+                spec = json.loads(cleaned)
+                if spec.get("headers") or not spec.get("rows"):
+                    break
+                spec_prompt += (
+                    "\nYour previous reply forgot the 'headers' field. "
+                    "ALWAYS include descriptive 'headers'."
+                )
+            except Exception:
+                spec = None
+                break
+        if not spec:
             return None
 
         sheet = str(spec.get("sheet", "Sheet1"))[:50]
         headers = spec.get("headers") or []
-        rows = spec.get("rows") or []
+        rows = [
+            row for row in (spec.get("rows") or [])[:30]
+            if isinstance(row, (list, tuple))
+        ]
         try:
             import openpyxl
 
@@ -342,7 +358,11 @@ class AIService:
 
     def _attach_document_action(self, action, user):
         """Turn a file_document action into a grounded evidence block with
-        the file's extracted content (page references included)."""
+        the file's extracted content (page references included).
+
+        Short documents are injected whole (up to DOC_CAP chars). Longer
+        documents select the pages whose text best matches the question, so
+        answers that live deep in a long file are still reachable."""
         if not user or not user.is_authenticated:
             return None
         from files.models import File
@@ -367,18 +387,89 @@ class AIService:
                 "another format."
             )
             return {"tool": "file_document", "file_id": file.id, "block": block}
-        full_text = (processed.get("full_text") or "")[:8000]
+
+        full_text = self._select_document_pages(
+            processed.get("full_text") or "",
+            processed.get("chunks") or [],
+            action.get("query") or "",
+        )
         block = (
             "Tool result (file_document):\n"
             f"Uploaded document: {file.original_name} (type {file.ext})\n"
             f"Extracted content:\n{full_text}\n\n"
             "Answer the user's question using ONLY this document content. "
-            "GROUNDING RULE: every specific claim must come from the "
-            "document text above. If the document lacks the information, "
-            "say you could not find it. Never invent content that is not "
-            "in the document."
+            "GROUNDING RULES:\n"
+            "- Every specific claim must come from the document text above. "
+            "If the document lacks the information, say you could not find "
+            "it. Never invent content that is not in the document.\n"
+            "- UNITS: quote figures with the unit exactly as printed (e.g. "
+            "'482.0 lakh' or '4.82 crore', 'minutes', '%'). 1 crore = 100 "
+            "lakh. Never change or substitute a figure's printed unit, and "
+            "never merge a number from one table with the unit of another.\n"
+            "- ROADMAPS: each roadmap/table row lists its own owner, date "
+            "and dependency. Never infer ordering, plans, or relationships "
+            "that are not written in the document.\n"
+            "- CAVEATS: before answering questions about verification, "
+            "assumptions or uncertainty, scan the document for phrases like "
+            "'not yet independently verified', 'attribution', 'assumed' and "
+            "quote them exactly.\n"
+            "- COMPUTATION: when asked to combine figures, use only the "
+            "listed numbers and keep their printed units in the answer."
         )
         return {"tool": "file_document", "file_id": file.id, "block": block}
+
+    # Max characters of document text injected into the LLM block.
+    DOC_CAP = 30000
+
+    @staticmethod
+    def _select_document_pages(full_text, chunks, query):
+        """Return full_text when it fits, else the pages matching the query."""
+        if len(full_text) <= AIService.DOC_CAP:
+            return full_text
+        import re as re_mod
+
+        stopwords = {
+            "what", "is", "the", "of", "in", "to", "and", "a", "an", "for",
+            "on", "with", "from", "does", "are", "was", "were", "did", "do",
+            "this", "that", "these", "those", "it", "its", "how", "much",
+            "many", "total", "which", "when", "who", "where", "why", "not",
+            "be", "by", "at", "or", "as", "my", "about", "tell", "me",
+            "please", "can", "you", "could", "will", "would", "should",
+        }
+        terms = [
+            t for t in re_mod.findall(r"[a-z0-9₹%.-]+", query.lower())
+            if t not in stopwords and len(t) > 1
+        ]
+        scored = []
+        for chunk in chunks:
+            text = (chunk.get("text") or "").lower()
+            score = sum(text.count(t) for t in terms)
+            scored.append((score, chunk))
+        scored.sort(key=lambda item: (-item[0], item[1].get("chunk_index", 0)))
+        # Always keep the first chunk (document context) + top matches.
+        selected = []
+        used = set()
+        for score, chunk in scored:
+            if score == 0 and selected:
+                break
+            idx = chunk.get("chunk_index", 0)
+            if idx in used:
+                continue
+            used.add(idx)
+            selected.append(chunk)
+            if sum(len(c.get("text") or "") for c in selected) >= AIService.DOC_CAP:
+                break
+        if not selected:
+            selected = chunks[:1]
+        selected.sort(key=lambda c: c.get("chunk_index", 0))
+        parts = []
+        for c in selected:
+            part = c.get("text") or ""
+            pages = c.get("pages") or []
+            if pages and not re_mod.search(r"\[Page \d+\]", part):
+                part = f"[Page {pages[0]}]\n{part}"
+            parts.append(part)
+        return "\n\n".join(parts)[:AIService.DOC_CAP]
     
     def _build_context_with_features(self, messages, use_tools=False, use_search=False):
         """
