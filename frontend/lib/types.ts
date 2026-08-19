@@ -23,3 +23,12 @@ export interface Message {
   token_count: number;
   created_at: string;
 }
+
+export interface UploadedFile {
+  id: number;
+  name: string;
+  size: number;
+  ext: string;
+  uploaded_at: string;
+  download_url: string;
+}

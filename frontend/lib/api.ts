@@ -1,4 +1,4 @@
-import type { Conversation, Message, User } from "./types";
+import type { Conversation, Message, UploadedFile, User } from "./types";
 
 export const API_URL =
   process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
@@ -85,13 +85,43 @@ export const conversations = {
     }),
 };
 
+export const files = {
+  upload: async (file: File): Promise<UploadedFile> => {
+    const form = new FormData();
+    form.append("file", file);
+    const headers: Record<string, string> = {};
+    const token = getToken();
+    if (token) headers.Authorization = `Token ${token}`;
+    const res = await fetch(`${API_URL}/api/files/`, {
+      method: "POST",
+      headers,
+      body: form,
+    });
+    if (!res.ok) {
+      let detail = `Upload failed (${res.status})`;
+      try {
+        const body = await res.json();
+        detail = body.detail ?? body.error ?? detail;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(res.status, detail);
+    }
+    return res.json() as Promise<UploadedFile>;
+  },
+  list: () => apiFetch<{ files: UploadedFile[] }>("/api/files/list/"),
+  remove: (id: number) =>
+    apiFetch<{ deleted: boolean }>(`/api/files/${id}/`, { method: "DELETE" }),
+  downloadUrl: (id: number) => `${API_URL}/api/files/${id}/download/`,
+};
+
 export const chat = {
   messages: (conversationId: number) =>
     apiFetch<Message[]>(`/api/chat/chat/${conversationId}/messages/`),
-  send: (conversationId: number, content: string, model?: string) =>
+  send: (conversationId: number, content: string, model?: string, fileId?: number) =>
     apiFetch<Message>(`/api/chat/chat/${conversationId}/send/`, {
       method: "POST",
-      body: JSON.stringify({ content, model }),
+      body: JSON.stringify({ content, model, file_id: fileId }),
     }),
   regenerate: (
     conversationId: number,
@@ -118,6 +148,7 @@ export const chat = {
     content: string,
     model: string | undefined,
     onDelta: (delta: string) => void,
+    fileId?: number,
   ): Promise<Message> =>
     new Promise((resolve, reject) => {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -127,7 +158,7 @@ export const chat = {
       fetch(`${API_URL}/api/chat/chat/${conversationId}/stream/`, {
         method: "POST",
         headers,
-        body: JSON.stringify({ content, model }),
+        body: JSON.stringify({ content, model, file_id: fileId }),
       })
         .then(async (res) => {
           if (!res.ok || !res.body) {

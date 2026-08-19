@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { chat } from "@/lib/api";
-import type { Message } from "@/lib/types";
+import { chat, files } from "@/lib/api";
+import type { Message, UploadedFile } from "@/lib/types";
 
 const MODELS = [
   "openai/gpt-oss-20b",
@@ -28,6 +28,9 @@ export default function ChatWindow({ conversationId, onTitleChanged }: ChatWindo
   const [streamingText, setStreamingText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<EditingState | null>(null);
+  const [pendingFile, setPendingFile] = useState<UploadedFile | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [prevConversationId, setPrevConversationId] = useState(conversationId);
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -38,6 +41,8 @@ export default function ChatWindow({ conversationId, onTitleChanged }: ChatWindo
     setStreamingText(null);
     setError(null);
     setEditing(null);
+    setPendingFile(null);
+    setUploadError(null);
   }
 
   useEffect(() => {
@@ -75,7 +80,10 @@ export default function ChatWindow({ conversationId, onTitleChanged }: ChatWindo
     const content = input.trim();
     if (!content || busy) return;
 
+    const fileId = pendingFile?.id;
     setInput("");
+    setPendingFile(null);
+    setUploadError(null);
     setError(null);
     setBusy(true);
 
@@ -94,7 +102,7 @@ export default function ChatWindow({ conversationId, onTitleChanged }: ChatWindo
     try {
       const saved = await chat.stream(convId, content, model, (delta) => {
         setStreamingText((prev) => (prev ?? "") + delta);
-      });
+      }, fileId);
       setMessages((prev) => [...prev, saved]);
       onTitleChanged();
     } catch (err) {
@@ -103,6 +111,19 @@ export default function ChatWindow({ conversationId, onTitleChanged }: ChatWindo
     } finally {
       setBusy(false);
       setStreamingText(null);
+    }
+  }
+
+  async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || busy) return;
+    setUploadError(null);
+    try {
+      const uploaded = await files.upload(file);
+      setPendingFile(uploaded);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : "Upload failed");
     }
   }
 
@@ -203,7 +224,48 @@ export default function ChatWindow({ conversationId, onTitleChanged }: ChatWindo
       </div>
 
       <form onSubmit={handleSend} className="border-t border-gray-200 p-4">
+        {pendingFile && (
+          <div className="mb-2 flex items-center gap-2 rounded-lg bg-indigo-50 px-3 py-1.5 text-xs text-indigo-700">
+            <span className="truncate">Attached: {pendingFile.name}</span>
+            <a
+              href={files.downloadUrl(pendingFile.id)}
+              download
+              className="shrink-0 underline hover:text-indigo-900"
+            >
+              download
+            </a>
+            <button
+              type="button"
+              onClick={() => setPendingFile(null)}
+              className="shrink-0 rounded px-1 hover:bg-indigo-100"
+              title="Remove attachment"
+            >
+              x
+            </button>
+          </div>
+        )}
+        {uploadError && (
+          <p className="mb-2 rounded-lg bg-red-50 px-3 py-1.5 text-xs text-red-700">
+            {uploadError}
+          </p>
+        )}
         <div className="flex gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".pdf,.txt,.md,.csv,.json,.xlsx,.docx,.doc"
+            className="hidden"
+            onChange={handleFileSelect}
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={busy}
+            title="Attach a file"
+            className="rounded-lg border border-gray-300 px-3 text-gray-500 hover:border-indigo-400 hover:text-indigo-600 disabled:opacity-50"
+          >
+            +
+          </button>
           <textarea
             value={input}
             onChange={(e) => setInput(e.target.value)}
