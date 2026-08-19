@@ -26,6 +26,11 @@ class Message(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     embedding = models.JSONField(null=True, blank=True, help_text="Vector embedding for semantic search")
 
+    # Structured spreadsheet card (created by the xlsx_create tool)
+    table_headers = models.JSONField(null=True, blank=True)
+    table_rows = models.JSONField(null=True, blank=True)
+    download_url = models.CharField(max_length=512, blank=True, default="")
+
     class Meta:
         ordering = ["created_at"]
         verbose_name = "Message"

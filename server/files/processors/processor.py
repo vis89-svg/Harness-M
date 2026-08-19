@@ -1,6 +1,7 @@
 """File processors for extracting text from various formats for RAG."""
 
 import os
+import re
 from typing import Dict, Any, List, Optional
 from pathlib import Path
 
@@ -30,6 +31,7 @@ class FileProcessor:
         '.md': '_process_markdown',
         '.csv': '_process_csv',
         '.json': '_process_json',
+        '.xlsx': '_process_xlsx',
     }
     
     def __init__(self):
@@ -68,49 +70,67 @@ class FileProcessor:
         return processor(file_path)
     
     def _process_pdf(self, file_path: str) -> Dict[str, Any]:
-        """Process PDF file and extract text."""
-        if not PDF_AVAILABLE:
-            raise ImportError("pdfplumber not installed. pip install pdfplumber")
-        
-        text = ""
+        """Process PDF file and extract text with page references."""
+        text_parts = []
         chunks = []
         page_count = 0
-        
+
         try:
-            with pdfplumber.open(file_path) as pdf:
-                page_count = len(pdf.pages)
-                
-                for i, page in enumerate(pdf.pages):
-                    try:
-                        page_text = page.extract_text()
-                        if page_text:
-                            text += page_text + "\n"
-                            
-                            # Create chunks of ~2000 characters
-                            if len(text) >= 2000:
-                                chunks.append({
-                                    "text": text[-2000:],
-                                    "source": file_path,
-                                    "page": i + 1,
-                                    "chunk_index": len(chunks),
-                                })
-                                text = ""  # Reset for next chunk
-                    except Exception:
-                        continue
-                        
+            if PDF_AVAILABLE:
+                with pdfplumber.open(file_path) as pdf:
+                    page_count = len(pdf.pages)
+                    for i, page in enumerate(pdf.pages):
+                        try:
+                            page_text = page.extract_text()
+                        except Exception:
+                            page_text = None
+                        if page_text and page_text.strip():
+                            text_parts.append(f"[Page {i + 1}]\n{page_text}")
+            else:
+                from pypdf import PdfReader
+
+                reader = PdfReader(file_path)
+                page_count = len(reader.pages)
+                for i, page in enumerate(reader.pages):
+                    page_text = page.extract_text() or ""
+                    if page_text.strip():
+                        text_parts.append(f"[Page {i + 1}]\n{page_text}")
         except Exception as e:
             raise Exception(f"Error processing PDF: {e}")
-        
-        # Add remaining text
-        if text.strip():
+
+        text = "\n\n".join(text_parts)
+
+        # Create chunks of ~2000 characters with page references
+        current_chunk = ""
+        current_pages = set()
+        for part in text_parts:
+            if len(current_chunk) + len(part) > 2000 and current_chunk:
+                chunks.append({
+                    "text": current_chunk,
+                    "source": file_path,
+                    "pages": sorted(current_pages),
+                    "chunk_index": len(chunks),
+                })
+                current_chunk = part
+                current_pages = {
+                    int(m) for m in re.findall(r"\[Page (\d+)\]", part)
+                }
+            else:
+                current_chunk += ("\n\n" if current_chunk else "") + part
+                current_pages.update(
+                    int(m) for m in re.findall(r"\[Page (\d+)\]", part)
+                )
+        if current_chunk.strip():
             chunks.append({
-                "text": text.strip(),
+                "text": current_chunk,
                 "source": file_path,
+                "pages": sorted(current_pages),
+                "chunk_index": len(chunks),
             })
-        
+
         self.processed_count += 1
         self.chunk_count += len(chunks)
-        
+
         return {
             "full_text": text,
             "chunks": chunks,
@@ -314,3 +334,43 @@ class FileProcessor:
             
         except Exception as e:
             raise Exception(f"Error processing JSON: {e}")
+
+    def _process_xlsx(self, file_path: str) -> Dict[str, Any]:
+        """Process XLSX file and extract structured data (openpyxl)."""
+        try:
+            import openpyxl
+
+            wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
+            parts = []
+            for ws in wb.worksheets:
+                parts.append(f"Sheet: {ws.title}")
+                max_row = min(ws.max_row or 0, 200)
+                for row in ws.iter_rows(min_row=1, max_row=max_row):
+                    values = [
+                        str(cell.value) if cell.value is not None else ""
+                        for cell in row
+                    ]
+                    if any(v.strip() for v in values):
+                        parts.append(" | ".join(values))
+
+            text = "\n".join(parts)
+            chunks = [
+                {
+                    "text": text[:5000],
+                    "source": file_path,
+                    "type": "xlsx",
+                    "row_count": len(parts) - len(wb.worksheets),
+                }
+            ]
+
+            self.processed_count += 1
+            self.chunk_count += len(chunks)
+
+            return {
+                "full_text": text,
+                "chunks": chunks,
+                "extension": ".xlsx",
+                "success": True,
+            }
+        except Exception as e:
+            raise Exception(f"Error processing XLSX: {e}")

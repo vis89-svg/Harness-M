@@ -16,6 +16,7 @@ Including another URLconf
 """
 from django.contrib import admin
 from django.urls import path, include
+from django.conf import settings
 
 urlpatterns = [
     path('admin/', admin.site.urls),
@@ -23,4 +24,10 @@ urlpatterns = [
     path('api/chat/', include('chat.urls')),
     path('api/observability/', include('observability.urls')),
     path('api/auth/', include('users.urls')),
+    path('api/files/', include('files.urls')),
 ]
+
+# Serve uploaded media in development
+if settings.DEBUG:
+    from django.conf.urls.static import static
+    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

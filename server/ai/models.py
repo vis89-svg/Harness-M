@@ -1,4 +1,5 @@
 from django.db import models
+from django.conf import settings
 from services.providers.groq import GroqProvider
 from services.providers.openrouter import OpenRouterProvider
 from services.providers.ollama import OllamaProvider
@@ -55,8 +56,16 @@ class AIService:
     @timeout(seconds=30, error_message="AI API call timed out")
     @retry(max_attempts=3, delay=0.5, backoff=2)
     def _generate_with_reliability(self, provider, messages, model=None, **kwargs):
-        """Generate with timeout and retry wrapping"""
-        return provider.generate(messages, model=model, **kwargs)
+        """Generate with timeout and retry wrapping.
+
+        Internal bookkeeping kwargs (conversation, user, attached_file_id)
+        are stripped before the provider call - providers only accept
+        API-valid parameters."""
+        provider_kwargs = {
+            k: v for k, v in kwargs.items()
+            if k not in ("conversation", "user", "attached_file_id")
+        }
+        return provider.generate(messages, model=model, **provider_kwargs)
     
     def generate(self, messages, model=None, conversation=None, user=None, **kwargs):
         """Generate a response using the configured provider with all features"""
@@ -71,12 +80,18 @@ class AIService:
         error = None
         
         try:
-            return self._generate_impl(messages, model=model, **kwargs)
+            return self._generate_impl(
+                messages, model=model, user=user, conversation=conversation,
+                **kwargs,
+            )
         except Exception as e:
             error = str(e)
             # Try fallback provider chain
             try:
-                fallback_result = self._generate_with_fallback(messages, model=model, **kwargs)
+                fallback_result = self._generate_with_fallback(
+                    messages, model=model, user=user, conversation=conversation,
+                    **kwargs,
+                )
                 used_fallback = True
                 fallback_provider = fallback_result.get("provider_used")
                 return fallback_result["response"]
@@ -133,7 +148,58 @@ class AIService:
         if classification:
             search_intent = self.search_service.needs_search(user_content)
             use_search = search_intent.get("requires", False)
-        
+
+        # Deterministic tool routing (calculator, datetime, documents)
+        tool_action = None
+        try:
+            from services.tools.router import ToolRouter
+            tool_action = ToolRouter().route(
+                user_content,
+                user=kwargs.get("user"),
+                attached_file_id=kwargs.get("attached_file_id"),
+            )
+        except Exception:
+            tool_action = None
+        if tool_action and tool_action.get("tool") == "xlsx_create":
+            tool_action = self._create_xlsx_from_query(user_content, kwargs.get("user"))
+        elif tool_action and tool_action.get("tool") == "file_document":
+            tool_action = self._attach_document_action(tool_action, kwargs.get("user"))
+
+        if tool_action and tool_action.get("tool") == "xlsx_create" and tool_action.get("table_headers") is not None:
+            # Deterministic spreadsheet card: fixed sentence + structured table.
+            return {
+                "content": "Your spreadsheet is ready below.",
+                "model": model or "openai/gpt-oss-20b",
+                "token_count": 0,
+                "table_headers": tool_action.get("table_headers"),
+                "table_rows": tool_action.get("table_rows"),
+                "download_url": tool_action.get("download_url", ""),
+            }
+
+        if tool_action and tool_action.get("block"):
+            # Deterministic tools (calculator/datetime) answer directly -
+            # no LLM phrasing, no risk of the model re-deriving numbers.
+            direct = self._tool_direct_answer(tool_action)
+            if direct is not None:
+                return {
+                    "content": direct,
+                    "model": model or "openai/gpt-oss-20b",
+                    "token_count": 0,
+                }
+            # Tool answers are exact - build context without web search
+            context = list(messages)
+            if not any(m.get("role") == "system" for m in context):
+                context.insert(0, {
+                    "role": "system",
+                    "content": "You are a helpful AI assistant. Be honest "
+                    "about uncertainty. Never invent facts, names, numbers, "
+                    "or codes to make an answer look plausible.",
+                })
+            context.append({"role": "system", "content": tool_action["block"]})
+            return self._generate_with_reliability(
+                self.provider, context, model=model, **kwargs
+            )
+
         # Determine if file processing should be used
         use_file_processing = False
         
@@ -152,6 +218,167 @@ class AIService:
             return self._generate_with_reliability(
                 self.provider, messages, model=model, **kwargs
             )
+
+    def _tool_direct_answer(self, tool_action):
+        """Produce a deterministic answer for calculator/datetime results.
+
+        Returns None when the result is an error or the tool needs LLM
+        phrasing (documents, xlsx creation)."""
+        result = tool_action.get("result") or {}
+        if result.get("error"):
+            return None
+        if tool_action.get("tool") == "datetime" and result.get("answer"):
+            return result["answer"]
+        if tool_action.get("tool") == "calculator" and "formatted" in result:
+            return f"The answer is {result['formatted']}."
+        return None
+
+    def _direct_stream(self, content, model=None, meta=None, **kwargs):
+        """Return a minimal single-chunk stream for deterministic answers.
+
+        When meta is provided, a final chunk with a .meta attribute carries
+        structured data (e.g. spreadsheet table) to the view, which stores
+        it on the saved message."""
+        from types import SimpleNamespace
+
+        chunk = SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content=content))]
+        )
+        if meta is not None:
+            meta_chunk = SimpleNamespace(meta=meta)
+            return iter([chunk, meta_chunk])
+        return iter([chunk])
+
+    def _create_xlsx_from_query(self, user_content, user):
+        """Create an Excel file from a natural-language request.
+
+        The LLM produces a small JSON sheet spec, openpyxl writes the file
+        deterministically, a File row is created, and the result is returned
+        as a grounded tool block. Any failure returns None (graceful
+        fallback to normal generation)."""
+        if not user or not user.is_authenticated:
+            return None
+        import json
+        import re as re_mod
+        from datetime import datetime
+        from pathlib import Path
+
+        spec_prompt = (
+            "You create Excel spreadsheet specs. The user asked: {q}\n\n"
+            "Reply with ONLY a JSON object (no markdown, no comments) of "
+            "the form:\n{{\"sheet\": \"<name>\", \"headers\": [\"A\", \"B\"], "
+            "\"rows\": [[...], [...]]}}\nDesign sensible sample data for the "
+            "request. Keep it under 30 rows. Include a 'Date' header for "
+            "trackers. Numbers as numbers, text as strings."
+        )
+        try:
+            raw = self._generate_with_reliability(
+                self.provider,
+                [
+                    {"role": "system", "content": "You output JSON only."},
+                    {"role": "user", "content": spec_prompt.format(
+                        q=user_content[:500])},
+                ],
+                model="openai/gpt-oss-20b",
+                temperature=0.2,
+            )
+            content = raw if isinstance(raw, str) else raw.get("content", "")
+            cleaned = re_mod.sub(
+                r"^```json\s*|^```\s*|```\s*$", "", content.strip(),
+                flags=re_mod.IGNORECASE,
+            )
+            spec = json.loads(cleaned)
+        except Exception:
+            return None
+
+        sheet = str(spec.get("sheet", "Sheet1"))[:50]
+        headers = spec.get("headers") or []
+        rows = spec.get("rows") or []
+        try:
+            import openpyxl
+
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = sheet
+            if headers:
+                ws.append(headers)
+            for row in rows[:30]:
+                ws.append(row)
+            user_dir = Path(settings.MEDIA_ROOT) / f"user_{user.id}"
+            user_dir.mkdir(parents=True, exist_ok=True)
+            filename = f"spreadsheet_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+            path = user_dir / filename
+            wb.save(path)
+            from files.models import File
+
+            file = File.objects.create(
+                user=user,
+                original_name=filename,
+                stored_path=str(path.relative_to(settings.MEDIA_ROOT)),
+                size=path.stat().st_size,
+                mime=(
+                    "application/vnd.openxmlformats-officedocument."
+                    "spreadsheetml.sheet"
+                ),
+                ext="xlsx",
+            )
+        except Exception:
+            return None
+        block = (
+            "Tool result (xlsx_create):\n"
+            f"Created spreadsheet '{sheet}' with {len(rows)} data rows.\n"
+            f"File ID: {file.id}\n"
+            f"Download URL: /api/files/{file.id}/download/\n\n"
+            "Tell the user the file is ready and give them the download URL."
+        )
+        return {
+            "tool": "xlsx_create",
+            "file_id": file.id,
+            "block": block,
+            "table_headers": headers,
+            "table_rows": rows,
+            "download_url": f"/api/files/{file.id}/download/",
+        }
+
+    def _attach_document_action(self, action, user):
+        """Turn a file_document action into a grounded evidence block with
+        the file's extracted content (page references included)."""
+        if not user or not user.is_authenticated:
+            return None
+        from files.models import File
+        from pathlib import Path
+
+        try:
+            file = File.objects.get(pk=action.get("file_id"), user=user, deleted=False)
+        except File.DoesNotExist:
+            return None
+        path = Path(settings.MEDIA_ROOT) / file.stored_path
+        if not path.exists():
+            return None
+        try:
+            processed = self.file_processor.process(str(path))
+        except Exception:
+            processed = None
+        if not processed or not (processed.get("full_text") or "").strip():
+            block = (
+                "Tool result (file_document):\n"
+                f"File '{file.original_name}' could not be processed.\n\n"
+                "Say the file could not be read and ask the user to try "
+                "another format."
+            )
+            return {"tool": "file_document", "file_id": file.id, "block": block}
+        full_text = (processed.get("full_text") or "")[:8000]
+        block = (
+            "Tool result (file_document):\n"
+            f"Uploaded document: {file.original_name} (type {file.ext})\n"
+            f"Extracted content:\n{full_text}\n\n"
+            "Answer the user's question using ONLY this document content. "
+            "GROUNDING RULE: every specific claim must come from the "
+            "document text above. If the document lacks the information, "
+            "say you could not find it. Never invent content that is not "
+            "in the document."
+        )
+        return {"tool": "file_document", "file_id": file.id, "block": block}
     
     def _build_context_with_features(self, messages, use_tools=False, use_search=False):
         """
@@ -592,8 +819,14 @@ class AIService:
 
     def _generate_with_fallback(self, messages, model=None, **kwargs):
         """Generate using the fallback provider chain."""
+        provider_kwargs = {
+            k: v for k, v in kwargs.items()
+            if k not in ("conversation", "user", "attached_file_id")
+        }
         try:
-            result = self.fallback.execute_with_fallback(messages, model=model, **kwargs)
+            result = self.fallback.execute_with_fallback(
+                messages, model=model, **provider_kwargs
+            )
             if isinstance(result, tuple):
                 response, was_primary = result
                 provider_used = self.provider_name if was_primary else "openrouter"
@@ -606,7 +839,9 @@ class AIService:
             }
         except AttributeError:
             # Fallback API not compatible; fall back to primary provider
-            response = self._generate_with_reliability(self.provider, messages, model=model, **kwargs)
+            response = self._generate_with_reliability(
+                self.provider, messages, model=model, **provider_kwargs
+            )
             return {
                 "response": response,
                 "provider_used": self.provider_name,
@@ -620,6 +855,11 @@ class AIService:
         """
         if model is None:
             model = "openai/gpt-oss-20b"
+
+        provider_kwargs = {
+            k: v for k, v in kwargs.items()
+            if k not in ("conversation", "user", "attached_file_id")
+        }
 
         # Determine if web search should be used (same logic as _generate_impl)
         user_content = ""
@@ -636,10 +876,59 @@ class AIService:
             except Exception:
                 use_search = False
 
+        # Deterministic tool routing (calculator, datetime, documents)
+        tool_action = None
+        try:
+            from services.tools.router import ToolRouter
+            tool_action = ToolRouter().route(
+                user_content,
+                user=kwargs.get("user"),
+                attached_file_id=kwargs.get("attached_file_id"),
+            )
+        except Exception:
+            tool_action = None
+        if tool_action and tool_action.get("tool") == "xlsx_create":
+            tool_action = self._create_xlsx_from_query(
+                user_content, kwargs.get("user")
+            )
+            if tool_action and tool_action.get("table_headers") is not None:
+                # Deterministic spreadsheet card: sentence + meta event with
+                # the structured table for the view to store on the message.
+                return self._direct_stream(
+                    "Your spreadsheet is ready below.",
+                    model=model,
+                    meta={
+                        "table_headers": tool_action.get("table_headers"),
+                        "table_rows": tool_action.get("table_rows"),
+                        "download_url": tool_action.get("download_url", ""),
+                    },
+                    **kwargs,
+                )
+        elif tool_action and tool_action.get("tool") == "file_document":
+            tool_action = self._attach_document_action(
+                tool_action, kwargs.get("user")
+            )
+
+        if tool_action and tool_action.get("block"):
+            # Deterministic tools (calculator/datetime) answer directly.
+            direct = self._tool_direct_answer(tool_action)
+            if direct is not None:
+                return self._direct_stream(direct, model=model, **kwargs)
+            messages = list(messages)
+            if not any(m.get("role") == "system" for m in messages):
+                messages.insert(0, {
+                    "role": "system",
+                    "content": "You are a helpful AI assistant. Be honest "
+                    "about uncertainty. Never invent facts, names, numbers, "
+                    "or codes to make an answer look plausible.",
+                })
+            messages.append({"role": "system", "content": tool_action["block"]})
+            return self.provider.stream(messages, model=model, **provider_kwargs)
+
         if use_search:
             messages = self._build_context_with_features(messages, use_search=True)
 
-        return self.provider.stream(messages, model=model, **kwargs)
+        return self.provider.stream(messages, model=model, **provider_kwargs)
     
     def get_context_limit(self):
         """Get the maximum context token limit from current provider"""

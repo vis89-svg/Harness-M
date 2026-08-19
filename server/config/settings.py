@@ -197,5 +197,9 @@ SUPABASE_URL = None
 SUPABASE_ANON_KEY = None
 SUPABASE_SERVICE_ROLE_KEY = None
 
+# Local media storage for uploaded files (Phase 2 files tool)
+MEDIA_ROOT = BASE_DIR / "media"
+MEDIA_URL = "/media/"
+
 # Groq API key
 GROQ_API_KEY = None

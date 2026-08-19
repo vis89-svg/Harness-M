@@ -23,6 +23,9 @@ server/run_server.bat
 server/db.sqlite3
 server/*.log
 
+# Uploaded media (Phase 2 files tool)
+server/media/
+
 # OS
 .DS_Store
 Thumbs.db

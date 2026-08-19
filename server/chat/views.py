@@ -49,16 +49,26 @@ class ChatViewSet(viewsets.ViewSet):
             self._build_full_context(conversation, request.user, user_message),
             conversation=conversation,
             user=request.user,
+            attached_file_id=request.data.get("file_id"),
         )
         
         # Save assistant response
+        content = response.get("content") or ""
+        if response.get("fallback_exhausted") or not content.strip():
+            content = (
+                "The AI provider is currently rate-limited or unavailable. "
+                "Please try again in a moment."
+            )
         assistant_message = Message.objects.create(
             conversation=conversation,
             user=request.user,
             role="assistant",
-            content=response["content"],
+            content=content,
             model=response.get("model", "openai/gpt-oss-20b"),
             token_count=response.get("token_count", 0),
+            table_headers=response.get("table_headers"),
+            table_rows=response.get("table_rows"),
+            download_url=response.get("download_url", ""),
         )
         
         # Generate embedding for assistant message (Phase 10)
@@ -101,9 +111,17 @@ class ChatViewSet(viewsets.ViewSet):
         
         def event_stream():
             collected = []
+            table_meta = None
             try:
-                stream = ai_service.stream(full_context, model=model)
+                stream = ai_service.stream(
+                    full_context, model=model, user=request.user,
+                    attached_file_id=request.data.get("file_id"),
+                )
                 for chunk in stream:
+                    meta = getattr(chunk, "meta", None)
+                    if meta is not None:
+                        table_meta = meta
+                        continue
                     delta = getattr(chunk.choices[0].delta, "content", None) if getattr(chunk, "choices", None) else None
                     token = delta or ""
                     if token:
@@ -111,6 +129,11 @@ class ChatViewSet(viewsets.ViewSet):
                         yield f"data: {json.dumps({'delta': token})}\n\n"
                 
                 content_full = "".join(collected)
+                if not content_full.strip():
+                    content_full = (
+                        "The AI provider is currently rate-limited or "
+                        "unavailable. Please try again in a moment."
+                    )
                 assistant_message = Message.objects.create(
                     conversation=conversation,
                     user=request.user,

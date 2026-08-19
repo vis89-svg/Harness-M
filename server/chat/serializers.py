@@ -6,6 +6,7 @@ class MessageSerializer(serializers.ModelSerializer):
     class Meta:
         model = Message
         fields = [
-            "id", "conversation", "role", "content", 
-            "model", "token_count", "created_at"
+            "id", "conversation", "role", "content",
+            "model", "token_count", "created_at",
+            "table_headers", "table_rows", "download_url",
         ]
